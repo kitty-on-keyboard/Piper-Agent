@@ -283,6 +283,13 @@ bool DaemonListener::start() {
     }
     ::chmod(config_.socket_path.c_str(), 0600);
 
+    if (::chmod(config_.socket_path.c_str(), S_IRUSR | S_IWUSR) != 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        ::unlink(config_.socket_path.c_str());
+        return false;
+    }
+
     if (::listen(listen_fd_, 5) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
