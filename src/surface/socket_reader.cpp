@@ -283,6 +283,8 @@ bool DaemonListener::start() {
     }
     ::chmod(config_.socket_path.c_str(), 0600);
 
+    ::chmod(config_.socket_path.c_str(), 0600);
+
     if (::listen(listen_fd_, 5) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
