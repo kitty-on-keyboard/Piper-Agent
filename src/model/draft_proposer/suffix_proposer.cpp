@@ -276,7 +276,6 @@ Proposal SuffixProposer::propose(std::span<const TokenId> context,
     return impl_->propose(context, max_tokens);
 }
 
-std::size_t SuffixProposer::indexed_tokens() const noexcept { return impl_->total_; }
 std::size_t SuffixProposer::sequence_count() const noexcept { return impl_->history_.size(); }
 std::size_t SuffixProposer::node_count() const noexcept {
     return impl_->nodes_.size() > 0 ? impl_->nodes_.size() - 1 : 0;
