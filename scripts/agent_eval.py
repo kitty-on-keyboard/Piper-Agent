@@ -783,6 +783,106 @@ def drive_sidecar(meta, model_dir, workspace, harness_dir, sampling, contract,
     return state
 
 
+def _ancestor_dirs(path):
+    cur = os.path.dirname(os.path.realpath(path))
+    out = []
+    while cur and cur != "/":
+        out.append(cur)
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return list(reversed(out))
+
+
+def _scrub_eval_env(raw_env, tmp_dir):
+    env = {}
+    for k, v in (raw_env or {}).items():
+        if (
+            k in ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "VIRTUAL_ENV")
+            or k.startswith("LC_")
+            or k.startswith("LMP_EVAL_")
+        ):
+            env[k] = v
+    env["TMPDIR"] = tmp_dir
+    env["TMP"] = tmp_dir
+    env["TEMP"] = tmp_dir
+    return env
+
+
+def _eval_seatbelt_cmd(workspace, shell_cmd, tmp_dir=None, extra_read_dirs=None, allow_loopback=False):
+    """Wrap post-run grading commands in Seatbelt on macOS so untrusted model edits
+    cannot read $HOME files, write outside workspace/per-check tmp, or reach external hosts."""
+    if sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
+        return ["/bin/sh", "-c", shell_cmd]
+    ws = os.path.realpath(workspace)
+    home = os.path.realpath(os.path.expanduser("~"))
+    esc = lambda p: p.replace("\\", "\\\\").replace('"', '\\"')
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+    ]
+    if allow_loopback or os.environ.get("LMP_EVAL_ALLOW_LOOPBACK") == "1":
+        lines.extend([
+            '(allow network-outbound (remote ip "localhost:*"))',
+            '(allow network-inbound (local ip "localhost:*"))',
+            '(allow network-bind (local ip "localhost:*"))',
+        ])
+    # Deny all $HOME reads by default, then re-allow only workspace, per-check tmp_dir,
+    # and explicit read-only harness/venv roots (never reopening $HOME or its ancestors).
+    lines.append(f'(deny file-read* (subpath "{esc(home)}"))')
+    read_allow = [ws]
+    if tmp_dir:
+        read_allow.append(os.path.realpath(tmp_dir))
+    for extra in extra_read_dirs or []:
+        if not extra:
+            continue
+        r = os.path.realpath(extra)
+        if r == home or r == "/" or home.startswith(r + os.sep):
+            continue
+        read_allow.append(r)
+    seen_anc = set()
+    for p in read_allow:
+        for anc in _ancestor_dirs(p):
+            if anc not in seen_anc:
+                seen_anc.add(anc)
+                lines.append(f'(allow file-read-metadata (literal "{esc(anc)}"))')
+        lines.append(f'(allow file-read* (subpath "{esc(p)}"))')
+    lines.extend([
+        "(deny file-write*)",
+        f'(allow file-write* (subpath "{esc(ws)}"))',
+    ])
+    if tmp_dir:
+        td = os.path.realpath(tmp_dir)
+        lines.append(f'(allow file-write* (subpath "{esc(td)}"))')
+    lines.extend([
+        '(allow file-write-data (literal "/dev/null"))',
+        '(allow file-write-data (literal "/dev/stdout"))',
+        '(allow file-write-data (literal "/dev/stderr"))',
+    ])
+    return ["/usr/bin/sandbox-exec", "-p", "\n".join(lines) + "\n", "/bin/sh", "-c", shell_cmd]
+
+
+def _run_eval_check_cmd(workspace, shell_cmd, env, timeout):
+    tmp_dir = tempfile.mkdtemp(prefix="lmpeval-tmp-")
+    try:
+        scrubbed = _scrub_eval_env(env, tmp_dir)
+        extra_reads = [
+            scrubbed.get("LMP_EVAL_HARNESS"),
+            scrubbed.get("VIRTUAL_ENV"),
+            sys.prefix,
+            sys.base_prefix,
+        ]
+        return subprocess.run(
+            _eval_seatbelt_cmd(workspace, shell_cmd, tmp_dir=tmp_dir, extra_read_dirs=extra_reads),
+            cwd=workspace, env=scrubbed,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def run_one(meta, model_dir, verbose, sampling, sampling_mode="standard"):
     """Runs one task in a throwaway copy of its workspace. Returns a score dict."""
     contract = capture_task_contract(meta)
@@ -814,10 +914,9 @@ def run_one(meta, model_dir, verbose, sampling, sampling_mode="standard"):
         "" if state["cancel_at_seconds"] is None else str(state["cancel_at_seconds"])
     )
     try:
-        check = subprocess.run(
-            ["/bin/sh", "-c", contract.check], cwd=workspace, env=grade_env,
-            capture_output=True, text=True,
-            timeout=meta.get("check_timeout_seconds", 120),
+        check = _run_eval_check_cmd(
+            workspace, contract.check, grade_env,
+            meta.get("check_timeout_seconds", 120),
         )
         check_returncode = check.returncode
         check_detail = (check.stdout + check.stderr)[-4096:]

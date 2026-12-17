@@ -88,3 +88,22 @@ jobs:
       - run: cmake --preset asan
       - run: cmake --build --preset asan -j3
       - run: ctest --preset gate-asan
+
+  tsan:
+    # ThreadSanitizer on concurrency-critical gate tests.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - run: |
+          npm ci --prefix extension
+          npm run compile --prefix extension
+
+      - run: cmake --preset tsan
+      - run: cmake --build --preset tsan -j3 --target test_spsc_channel test_pcc_store test_pcc_cas test_pcc_recall test_pcc_context pcc_mcp_server test_mcp_session test_mcp_stdio test_mcp_host test_parallel_calls test_registry test_host_helpers test_agent_step test_worker
+      - run: ctest --test-dir build-tsan --output-on-failure -R "^(test_spsc_channel|test_pcc_store|test_pcc_cas|test_pcc_recall|test_pcc_context|test_mcp_session|test_mcp_stdio|test_mcp_host|test_parallel_calls|test_registry|test_host_helpers|test_agent_step|test_worker)$"

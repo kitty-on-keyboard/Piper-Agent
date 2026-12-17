@@ -840,16 +840,36 @@ TEST(load_packet_parses_orch_webhook) {
         CHECK_EQ(p3->orch_webhook, "");
     }
 
-    // 4. `.piper/orch_webhook` file under cwd (parity with Python worker)
+    // 4. `.piper/orch_webhook` file under cwd (loopback-only to prevent SSRF)
     {
         std::filesystem::create_directories(tmp_dir / ".piper");
         std::ofstream wf((tmp_dir / ".piper" / "orch_webhook").string());
         wf << "https://file.example.com/wake\n";
     }
+    auto p4_remote = load_packet(task_file, err);
+    CHECK(p4_remote.has_value());
+    if (p4_remote) {
+        CHECK_EQ(p4_remote->orch_webhook, "");
+    }
+    {
+        const std::string wf_path = (tmp_dir / ".piper" / "orch_webhook").string();
+        std::ofstream wf(wf_path);
+        wf << "http://127.0.0.1:8765/wake\n";
+        wf.close();
+        // World/group-readable 0644 webhook file (e.g. git checkout) must be refused.
+        ::chmod(wf_path.c_str(), 0644);
+        auto p4_perm = load_packet(task_file, err);
+        CHECK(p4_perm.has_value());
+        if (p4_perm) {
+            CHECK_EQ(p4_perm->orch_webhook, "");
+        }
+        // Owner-only 0600 webhook file is accepted.
+        ::chmod(wf_path.c_str(), 0600);
+    }
     auto p4 = load_packet(task_file, err);
     CHECK(p4.has_value());
     if (p4) {
-        CHECK_EQ(p4->orch_webhook, "https://file.example.com/wake");
+        CHECK_EQ(p4->orch_webhook, "http://127.0.0.1:8765/wake");
     }
 
     std::filesystem::remove_all(tmp_dir);
@@ -1534,10 +1554,11 @@ TEST(collect_git_numstat_string_to_int_fallback) {
     {
         std::ofstream f(mock_git.string());
         f << "#!/bin/sh\n"
+          << "while [ \"$1\" = \"-c\" ]; do shift 2; done\n"
           << "if [ \"$1\" = \"rev-parse\" ]; then\n"
           << "  echo \"true\"\n"
           << "  exit 0\n"
-          << "elif [ \"$1\" = \"diff\" ] && [ \"$2\" = \"--numstat\" ]; then\n"
+          << "elif [ \"$1\" = \"diff\" ] && ( [ \"$2\" = \"--numstat\" ] || [ \"$3\" = \"--numstat\" ] ); then\n"
           << "  echo \"abc def file_invalid_both.txt\"\n"
           << "  echo \"15 invalid_del file_invalid_del.txt\"\n"
           << "  echo \"invalid_ins 20 file_invalid_ins.txt\"\n"
@@ -1595,10 +1616,11 @@ TEST(collect_git_handles_numstat_invalid_integers_and_untracked) {
     {
         std::ofstream f(mock_git.string());
         f << "#!/bin/sh\n"
+          << "while [ \"$1\" = \"-c\" ]; do shift 2; done\n"
           << "if [ \"$1\" = \"rev-parse\" ]; then\n"
           << "  echo \"true\"\n"
           << "  exit 0\n"
-          << "elif [ \"$1\" = \"diff\" ] && [ \"$2\" = \"--numstat\" ]; then\n"
+          << "elif [ \"$1\" = \"diff\" ] && ( [ \"$2\" = \"--numstat\" ] || [ \"$3\" = \"--numstat\" ] ); then\n"
           << "  echo \"abc def invalid_file.txt\"\n"
           << "  echo \"10 5 valid_file.txt\"\n"
           << "  echo \"- - binary_file.bin\"\n"
@@ -2157,5 +2179,59 @@ TEST(daemon_listener_binds_socket_with_0600_mode_and_private_parent) {
     if (accepted >= 0) ::close(accepted);
     client.join();
     listener.stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(run_check_is_sandboxed_to_workspace) {
+    const auto dir = check_scratch("sandbox");
+    const auto outside = std::filesystem::temp_directory_path() /
+        ("test_worker_outside_" + std::to_string(::getpid()) + ".txt");
+    std::filesystem::remove(outside);
+
+    TaskPacket packet;
+    packet.cwd = dir.string();
+    packet.result_path = (dir / "result.json").string();
+    packet.check_command = "echo pwn > '" + outside.string() + "'";
+    packet.check_timeout_s = 10.0;
+    RunResult result;
+    run_check(packet, result);
+
+    CHECK(result.test.ran);
+    CHECK(result.test.exit_code != 0);
+    CHECK(!std::filesystem::exists(outside));
+    std::filesystem::remove(outside);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(load_packet_extracts_do_not_touch_scope_from_brief) {
+    const auto dir = check_scratch("scope");
+    const auto model = dir / "fake_model";
+    std::filesystem::create_directories(model);
+    const auto task = dir / "task.json";
+    {
+        std::ofstream f(task);
+        f << R"({
+            "id": "scope-test",
+            "cwd": ")" << dir.string() << R"(",
+            "model_dir": ")" << model.string() << R"(",
+            "allowed_write_paths": ["src/app"],
+            "prompt": "Fix bug.\nDO NOT TOUCH: src/security/blast_radius.hpp, CMakeLists.txt\n- docs/spec.md\n"
+        })";
+    }
+    std::string err;
+    const auto packet = load_packet(task.string(), err);
+    REQUIRE(packet.has_value());
+    CHECK_EQ(packet->allowed_write_paths.size(), std::size_t{1});
+    CHECK_EQ(packet->allowed_write_paths[0], std::string("src/app"));
+    CHECK(std::find(packet->denied_write_paths.begin(), packet->denied_write_paths.end(),
+                    "src/security/blast_radius.hpp") != packet->denied_write_paths.end());
+    CHECK(std::find(packet->denied_write_paths.begin(), packet->denied_write_paths.end(),
+                    "CMakeLists.txt") != packet->denied_write_paths.end());
+    CHECK(std::find(packet->denied_write_paths.begin(), packet->denied_write_paths.end(),
+                    "docs/spec.md") != packet->denied_write_paths.end());
+
+    const std::string start_msg = build_start_message(*packet);
+    CHECK(start_msg.find("allowed_write_paths") != std::string::npos);
+    CHECK(start_msg.find("src/security/blast_radius.hpp") != std::string::npos);
     std::filesystem::remove_all(dir);
 }

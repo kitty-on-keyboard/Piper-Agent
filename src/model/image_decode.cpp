@@ -52,6 +52,10 @@ class CFRef {
 
 bool decode_source(CGImageSourceRef src, long long max_pixels, ImageRGB& out,
                    std::string& error) {
+    if (max_pixels <= 0) {
+        error = "invalid max_pixels limit";
+        return false;
+    }
     if (src == nullptr || CGImageSourceGetCount(src) == 0) {
         error = "not a decodable image (no image data found)";
         return false;

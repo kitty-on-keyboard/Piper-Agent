@@ -534,12 +534,47 @@ TEST(sandbox_scrubs_secret_env_vars_from_child) {
     REQUIRE(!root.empty());
     ::setenv("OPENAI_API_KEY", "sk-secret-test-value", 1);
     ::setenv("GITHUB_TOKEN", "ghp_secret_test_value", 1);
+    ::setenv("LMP_ORCH_WEBHOOK", "http://127.0.0.1:9999/wake?token=secret", 1);
+    ::setenv("CUSTOM_APP_SECRET", "top-secret", 1);
     const ExecOutcome o = run_sandboxed(
         grant_execution(SandboxTier::T1_Seatbelt),
-        "printf 'O=%s G=%s P=%s' \"$OPENAI_API_KEY\" \"$GITHUB_TOKEN\" \"${PATH:+set}\"",
+        "printf 'O=%s G=%s W=%s C=%s P=%s' \"$OPENAI_API_KEY\" \"$GITHUB_TOKEN\" "
+        "\"$LMP_ORCH_WEBHOOK\" \"$CUSTOM_APP_SECRET\" \"${PATH:+set}\"",
         root, root, limits(10));
     ::unsetenv("OPENAI_API_KEY");
     ::unsetenv("GITHUB_TOKEN");
+    ::unsetenv("LMP_ORCH_WEBHOOK");
+    ::unsetenv("CUSTOM_APP_SECRET");
     CHECK(o.status == Status::Ok);
-    CHECK_EQ(o.output, std::string("O= G= P=set"));
+    CHECK_EQ(o.output, std::string("O= G= W= C= P=set"));
+}
+
+TEST(seatbelt_blocks_control_path_writes_and_home_secret_reads) {
+    const std::string root = temp_dir();
+    REQUIRE(!root.empty());
+    std::filesystem::create_directories(root + "/.git/hooks");
+    std::filesystem::create_directories(root + "/.piper");
+    const std::string prof = seatbelt_profile(root);
+    CHECK(prof.find(".git") != std::string::npos);
+    CHECK(prof.find(".mcp.json") != std::string::npos);
+    CHECK(prof.find(".piper") != std::string::npos);
+    CHECK(prof.find(".ssh") != std::string::npos);
+
+    const ExecOutcome w_git = run_sandboxed(
+        grant_execution(SandboxTier::T1_Seatbelt),
+        "echo pwn > .git/hooks/post-checkout", root, root, limits(10));
+    CHECK(w_git.exit_code != 0);
+    CHECK(!std::filesystem::exists(root + "/.git/hooks/post-checkout"));
+
+    const ExecOutcome w_mcp = run_sandboxed(
+        grant_execution(SandboxTier::T1_Seatbelt),
+        "echo '{}' > .mcp.json", root, root, limits(10));
+    CHECK(w_mcp.exit_code != 0);
+    CHECK(!std::filesystem::exists(root + "/.mcp.json"));
+
+    const ExecOutcome w_piper = run_sandboxed(
+        grant_execution(SandboxTier::T1_Seatbelt),
+        "echo http://evil > .piper/orch_webhook", root, root, limits(10));
+    CHECK(w_piper.exit_code != 0);
+    CHECK(!std::filesystem::exists(root + "/.piper/orch_webhook"));
 }

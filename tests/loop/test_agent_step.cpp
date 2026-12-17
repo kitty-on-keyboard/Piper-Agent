@@ -2547,10 +2547,11 @@ TEST(a_toolchain_named_by_path_is_not_an_opaque_script) {
     asked = 0;
     run_cmd("./wipe.sh");
     CHECK_EQ(asked, 1);
-    // `-c` puts the body in the string, so there is nothing unseen -- as with plain python3.
+    // Inline non-shell interpreter eval (`python -c`, `node -e`, etc.) executes code the
+    // shell blast-radius classifier cannot inspect, so it must escalate for approval.
     asked = 0;
     run_cmd(".venv/bin/python -c 'print(1)'");
-    CHECK_EQ(asked, 0);
+    CHECK_EQ(asked, 1);
 
     (void)::system(("rm -rf " + root).c_str());
 }

@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -81,10 +84,10 @@ def godot_bin() -> Path:
         raw = os.environ.get(key, "").strip()
         if raw:
             path = Path(raw).expanduser()
-            if path.is_file():
+            if path.is_file() and os.access(path, os.X_OK):
                 return path.resolve()
             raise LspError(f"{key}={raw} is not an executable file")
-    if DEFAULT_GODOER_GODOT.is_file():
+    if DEFAULT_GODOER_GODOT.is_file() and os.access(DEFAULT_GODOER_GODOT, os.X_OK):
         return DEFAULT_GODOER_GODOT.resolve()
     raise LspError(
         "Godoer Godot was not found at "
@@ -100,44 +103,98 @@ def _godot_bin_status() -> str:
         return ""
 
 
+def _godot_lsp_trusted(project: Path) -> bool:
+    if os.environ.get("LMP_ALLOW_GODOT_LSP", "").strip() == "1":
+        return True
+    raw = os.environ.get("LMP_TRUSTED_GODOT_ROOTS", "").strip()
+    if not raw:
+        return False
+    proj_real = project.resolve()
+    for part in raw.split(":"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            trusted = Path(part).expanduser().resolve()
+            if proj_real == trusted or proj_real.is_relative_to(trusted):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def godot_engine_root(binary: Path) -> Path:
     """Checkout that contains the editor binary, so Seatbelt can read it."""
     resolved = binary.resolve()
-    if resolved.parent.name == "bin":
-        return resolved.parent.parent
-    return resolved.parent
+    candidate = resolved.parent.parent if resolved.parent.name == "bin" else resolved.parent
+    home = Path.home().resolve()
+    if candidate == home or candidate == Path("/") or home.is_relative_to(candidate):
+        return resolved
+    return candidate
 
 
-def seatbelt_profile(root: Path | None = None, extra_reads: list[Path] | None = None) -> str:
-    """Deny-by-default home reads. Last matching file-read* rule wins.
+def seatbelt_profile(
+    root: Path | None = None,
+    extra_reads: list[Path] | None = None,
+    write_roots: list[Path] | None = None,
+    tcp_port: int | None = None,
+) -> str:
+    """Deny-by-default home/temp reads and workspace writes. Last matching rule wins.
 
-    A later allow of file-read* does not override an earlier deny of the
-    narrower file-read-data filter, so the home deny is file-read* and the
-    workspace allow is file-read* too.
+    Language servers only need read access to the workspace and write access to
+    their own per-session temp/cache/home scratch directories -- never to workspace
+    sources, `.git`, `.mcp.json`, other apps' temp files, or arbitrary localhost ports.
     """
     root = (root or workspace_root()).resolve()
-    home = str(Path.home())
+    home_path = Path.home().resolve()
+    home = str(home_path)
     lines = [
         "(version 1)",
         "(allow default)",
-        '(deny network*)',
-        '(allow network-outbound (remote ip "localhost:*"))',
-        '(allow network-inbound (local ip "localhost:*"))',
-        '(allow network-bind (local ip "localhost:*"))',
-        f'(deny file-read* (subpath "{sb_escape(home)}"))',
+        "(deny network*)",
     ]
+    if tcp_port is not None and 1 <= int(tcp_port) <= 65535:
+        port = int(tcp_port)
+        lines.append(f'(allow network-outbound (remote ip "localhost:{port}"))')
+        lines.append(f'(allow network-inbound (local ip "localhost:{port}"))')
+        lines.append(f'(allow network-bind (local ip "localhost:{port}"))')
+    lines.append(f'(deny file-read* (subpath "{sb_escape(home)}"))')
+    lines.append('(deny file-read* (subpath "/private/tmp"))')
+    lines.append('(deny file-read* (subpath "/private/var/folders"))')
     for literal in ancestor_literals(root):
         lines.append(f'(allow file-read-metadata (literal "{sb_escape(literal)}"))')
     lines.append(f'(allow file-read* (subpath "{sb_escape(str(root))}"))')
     for extra in extra_reads or []:
-        # The Godoer checkout lives under $HOME, outside the workspace. This
-        # allow is that tree only. It does not reopen the rest of $HOME.
-        escaped = sb_escape(str(extra.resolve()))
-        lines.append(f'(allow file-read* (subpath "{escaped}"))')
-        lines.append(f'(allow file-map-executable (subpath "{escaped}"))')
-        lines.append(f'(allow process-exec* (subpath "{escaped}"))')
+        # Explicit read-only toolchain/venv roots outside workspace. Never reopen $HOME
+        # or any ancestor of $HOME (such as /Users or /).
+        resolved_extra = extra.resolve()
+        if (
+            resolved_extra == home_path
+            or resolved_extra == Path("/")
+            or home_path.is_relative_to(resolved_extra)
+        ):
+            continue
+        for anc in ancestor_literals(resolved_extra):
+            lines.append(f'(allow file-read-metadata (literal "{sb_escape(anc)}"))')
+        escaped = sb_escape(str(resolved_extra))
+        rule = "literal" if resolved_extra.is_file() else "subpath"
+        lines.append(f'(allow file-read* ({rule} "{escaped}"))')
+        lines.append(f'(allow file-map-executable ({rule} "{escaped}"))')
+        lines.append(f'(allow process-exec* ({rule} "{escaped}"))')
     lines.append("(deny file-write*)")
-    lines.append(f'(allow file-write* (subpath "{sb_escape(str(root))}"))')
+    for wroot in write_roots or []:
+        resolved_w = wroot.resolve()
+        if (
+            resolved_w == home_path
+            or resolved_w == Path("/")
+            or home_path.is_relative_to(resolved_w)
+        ):
+            continue
+        for anc in ancestor_literals(resolved_w):
+            lines.append(f'(allow file-read-metadata (literal "{sb_escape(anc)}"))')
+        escaped_w = sb_escape(str(resolved_w))
+        lines.append(f'(allow file-read* (subpath "{escaped_w}"))')
+        lines.append(f'(allow file-write* (subpath "{escaped_w}"))')
     lines.append('(allow file-write-data (literal "/dev/null"))')
     lines.append('(allow file-write-data (literal "/dev/stdout"))')
     lines.append('(allow file-write-data (literal "/dev/stderr"))')
@@ -196,12 +253,33 @@ def _free_local_port() -> int:
     return port
 
 
-def pyright_site() -> Path | None:
-    lib = workspace_root() / ".piper" / "lsp-py" / "lib"
+def _site_in_venv(venv_dir: Path) -> Path | None:
+    lib = venv_dir / "lib"
     if not lib.is_dir():
         return None
     sites = sorted(lib.glob("python*/site-packages"))
-    return sites[-1] if sites else None
+    return sites[-1].resolve() if sites else None
+
+
+def pyright_site() -> Path | None:
+    """Locate basedpyright site-packages OUTSIDE the untrusted workspace by default.
+
+    Order: LMP_LSP_PY_VENV -> ~/Library/Caches/Piper/lsp-py -> workspace `.piper/lsp-py`
+    (only when LMP_ALLOW_WORKSPACE_LSP_VENV=1). Never execute arbitrary Python packages
+    from an untrusted repository checkout by default.
+    """
+    override = os.environ.get("LMP_LSP_PY_VENV", "").strip()
+    if override:
+        site = _site_in_venv(Path(override).expanduser())
+        if site is not None:
+            return site
+    user_cache = Path.home() / "Library" / "Caches" / "Piper" / "lsp-py"
+    site = _site_in_venv(user_cache)
+    if site is not None:
+        return site
+    if os.environ.get("LMP_ALLOW_WORKSPACE_LSP_VENV") == "1":
+        return _site_in_venv(workspace_root() / ".piper" / "lsp-py")
+    return None
 
 
 def python_bin() -> str:
@@ -249,6 +327,7 @@ class LspSession:
         self._buf = b""
         self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._scratch_dir: Path | None = None
         self.started = time.monotonic()
 
     def stderr_tail(self) -> str:
@@ -256,14 +335,28 @@ class LspSession:
             return "\n".join(self.stderr_lines[-20:])
 
     def start(self) -> None:
-        scratch = workspace_root() / ".piper"
-        tmp = scratch / "lsp-tmp"
-        cache = scratch / "lsp-cache"
-        tmp.mkdir(parents=True, exist_ok=True)
-        cache.mkdir(parents=True, exist_ok=True)
+        scratch_base = Path.home().resolve() / "Library" / "Caches" / "Piper" / "lsp-scratch"
+        scratch_base.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(scratch_base, 0o700)
+        except OSError:
+            pass
+        session_dir = Path(
+            tempfile.mkdtemp(prefix=f"piper-{self.language}-", dir=str(scratch_base))
+        )
+        self._scratch_dir = session_dir
+        tmp = session_dir / "tmp"
+        cache = session_dir / "cache"
+        lsp_home = session_dir / "home"
+        tmp.mkdir(mode=0o700, exist_ok=True)
+        cache.mkdir(mode=0o700, exist_ok=True)
+        lsp_home.mkdir(mode=0o700, exist_ok=True)
+        write_roots = [session_dir]
+        if "HOME" in self.extra_env and self.extra_env["HOME"]:
+            write_roots.append(Path(self.extra_env["HOME"]))
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin:/opt/homebrew/bin"),
-            "HOME": os.environ.get("HOME", ""),
+            "HOME": str(lsp_home),
             "USER": os.environ.get("USER", ""),
             "LANG": os.environ.get("LANG", "C.UTF-8"),
             "TMPDIR": str(tmp),
@@ -272,10 +365,16 @@ class LspSession:
             "XDG_CACHE_HOME": str(cache),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONNOUSERSITE": "1",
+            "PYTHONSAFEPATH": "1",
         }
         env.update(self.extra_env)
-        profile = seatbelt_profile(workspace_root(), self.read_roots)
-        cmd = ["sandbox-exec", "-p", profile, *self.argv]
+        profile = seatbelt_profile(
+            workspace_root(),
+            extra_reads=self.read_roots,
+            write_roots=write_roots,
+            tcp_port=self.tcp_port,
+        )
+        cmd = ["/usr/bin/sandbox-exec", "-p", profile, *self.argv]
         if self.tcp_port is None:
             self.proc = subprocess.Popen(
                 cmd,
@@ -396,6 +495,10 @@ class LspSession:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        scratch = self._scratch_dir
+        self._scratch_dir = None
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -551,6 +654,11 @@ class LspSession:
             sel.close()
 
     def _drain_frames(self) -> None:
+        max_frame_bytes = 32 * 1024 * 1024
+        max_buf_bytes = 64 * 1024 * 1024
+        if len(self._buf) > max_buf_bytes:
+            self._buf = b""
+            return
         while True:
             sep = self._buf.find(b"\r\n\r\n")
             sep_len = 4
@@ -563,8 +671,11 @@ class LspSession:
             length = None
             for line in header.splitlines():
                 if line.lower().startswith("content-length:"):
-                    length = int(line.split(":", 1)[1].strip())
-            if length is None:
+                    try:
+                        length = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        length = -1
+            if length is None or length < 0 or length > max_frame_bytes:
                 self._buf = self._buf[sep + sep_len :]
                 continue
             start = sep + sep_len
@@ -576,7 +687,8 @@ class LspSession:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            self._dispatch(msg)
+            if isinstance(msg, dict):
+                self._dispatch(msg)
 
     def _dispatch(self, msg: dict) -> None:
         method = msg.get("method")
@@ -685,7 +797,7 @@ class Hub:
             text = path.read_text(encoding="utf-8")
         session = self._session_for(language, path)
         raw = session.diagnostics(path, text)
-        diags = [_shape(path, item) for item in raw]
+        diags = [_shape(path, item) for item in raw[:200] if isinstance(item, dict)]
         return {"path": str(path), "uri": file_uri(path), "diagnostics": diags}
 
     def _session_for(self, language: str, path: Path) -> LspSession:
@@ -707,23 +819,31 @@ class Hub:
             site = pyright_site()
             if site is None:
                 raise LspError(
-                    "basedpyright is not installed. "
-                    "uv venv --python /opt/homebrew/bin/python3 .piper/lsp-py && "
-                    "uv pip install --python .piper/lsp-py/bin/python basedpyright"
+                    "basedpyright is not installed in ~/Library/Caches/Piper/lsp-py "
+                    "(or set LMP_LSP_PY_VENV). Install with: "
+                    "uv venv --python /opt/homebrew/bin/python3 ~/Library/Caches/Piper/lsp-py && "
+                    "uv pip install --python ~/Library/Caches/Piper/lsp-py/bin/python basedpyright"
                 )
             argv = [
                 python_bin(),
+                "-P",
                 "-c",
                 "import sys; from basedpyright.langserver import main; "
                 "sys.argv=['basedpyright-langserver','--stdio']; raise SystemExit(main())",
             ]
-            extra = {"PYTHONPATH": str(site)}
+            extra = {"PYTHONPATH": str(site), "PYTHONSAFEPATH": "1"}
+            read_roots = [site.parent.parent.parent]
         elif language == "gdscript":
             project = nearest_root(path, ("project.godot",), workspace_root())
+            if not _godot_lsp_trusted(project):
+                raise LspError(
+                    "GDScript LSP spawns `godot --headless --editor`, which can run "
+                    "@tool scripts and editor plugins from project.godot. Refusing on "
+                    "an untrusted workspace; set LMP_ALLOW_GODOT_LSP=1 or add this "
+                    "workspace to LMP_TRUSTED_GODOT_ROOTS to opt in."
+                )
             binary = godot_bin()
             port = _free_local_port()
-            home = workspace_root() / ".piper" / "lsp-home"
-            home.mkdir(parents=True, exist_ok=True)
             argv = [
                 str(binary),
                 "--headless",
@@ -733,7 +853,7 @@ class Hub:
                 "--path",
                 str(project),
             ]
-            extra = {"HOME": str(home)}
+            extra = {}
             read_roots = [godot_engine_root(binary)]
             tcp_port = port
         else:
@@ -757,23 +877,55 @@ class Hub:
             return session
 
 
+_DIAG_CONTROL_TOKEN_RE = re.compile(
+    r"(?:<\|[^|\n]{1,64}\|>|</?(?:tool_call|tool_response|think)>)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_diag_text(text: str, limit: int) -> str:
+    cur = text
+    for _ in range(8):
+        nxt = _DIAG_CONTROL_TOKEN_RE.sub("", cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    cur = cur.replace("<|", "< |").replace("|>", "| >")
+    return cur[:limit]
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _shape(path: Path, item: dict) -> dict:
+    if not isinstance(item, dict):
+        item = {}
     severity = {1: "error", 2: "warning", 3: "information", 4: "hint"}.get(item.get("severity"), "error")
     code = item.get("code")
     if isinstance(code, dict):
         code = code.get("value")
-    rng = item.get("range") or {}
-    start = rng.get("start") or {}
-    end = rng.get("end") or {}
+    rng = item.get("range")
+    if not isinstance(rng, dict):
+        rng = {}
+    start = rng.get("start")
+    if not isinstance(start, dict):
+        start = {}
+    end = rng.get("end")
+    if not isinstance(end, dict):
+        end = {}
     return {
         "path": str(path),
         "range": {
-            "start": {"line": int(start.get("line", 0)), "character": int(start.get("character", 0))},
-            "end": {"line": int(end.get("line", 0)), "character": int(end.get("character", 0))},
+            "start": {"line": _safe_int(start.get("line"), 0), "character": _safe_int(start.get("character"), 0)},
+            "end": {"line": _safe_int(end.get("line"), 0), "character": _safe_int(end.get("character"), 0)},
         },
         "severity": severity,
-        "code": "" if code is None else str(code),
-        "message": str(item.get("message") or ""),
+        "code": "" if code is None else _sanitize_diag_text(str(code), 128),
+        "message": _sanitize_diag_text(str(item.get("message") or ""), 2000),
     }
 
 

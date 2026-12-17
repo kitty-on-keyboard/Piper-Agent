@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -164,6 +165,9 @@ void registry_release(const std::string& path) {
 }
 
 [[nodiscard]] bool write_all(int fd, const char* data, std::size_t len) {
+    if (fd < 0) {
+        return false;
+    }
     std::size_t done = 0;
     while (done < len) {
         const ssize_t n = ::write(fd, data + done, len - done);
@@ -171,6 +175,9 @@ void registry_release(const std::string& path) {
             if (errno == EINTR) {
                 continue;
             }
+            return false;
+        }
+        if (n == 0) {
             return false;
         }
         done += static_cast<std::size_t>(n);
@@ -265,6 +272,10 @@ bool base64_decode(std::string_view in, std::string& out) {
             }
             v = (v << 6U) | static_cast<std::uint32_t>(d);
         }
+        if (pad > 2 || (pad > 0 && i + 4 < in.size())) {
+            out.clear();
+            return false;
+        }
         out.push_back(static_cast<char>((v >> 16U) & 0xFFU));
         if (pad < 2) {
             out.push_back(static_cast<char>((v >> 8U) & 0xFFU));
@@ -293,7 +304,182 @@ void append_field(std::string& out, std::string_view key, std::string_view value
     (void)append_json_string(out, base64_encode(value));
 }
 
+bool is_secret_char(char c, bool allow_dash, bool allow_dot_slash) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    if (std::isalnum(u) != 0 || c == '_') {
+        return true;
+    }
+    if (allow_dash && c == '-') {
+        return true;
+    }
+    if (allow_dot_slash && (c == '.' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-')) {
+        return true;
+    }
+    return false;
+}
+
+bool is_boundary_before(std::string_view s, std::size_t pos) noexcept {
+    if (pos == 0) {
+        return true;
+    }
+    const auto prev = static_cast<unsigned char>(s[pos - 1]);
+    return std::isalnum(prev) == 0 && prev != '_';
+}
+
+bool try_redact_at(std::string_view in, std::size_t pos, std::size_t& advance,
+                   std::string_view& replacement) noexcept {
+    const std::string_view tail = in.substr(pos);
+
+    // 1. PEM private key block: -----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----
+    if (tail.starts_with("-----BEGIN ")) {
+        const std::size_t header_end = tail.find("PRIVATE KEY-----");
+        const std::size_t nl = tail.find('\n');
+        if (header_end != std::string_view::npos &&
+            (nl == std::string_view::npos || header_end < nl)) {
+            const std::size_t footer = tail.find("-----END ", header_end);
+            if (footer != std::string_view::npos) {
+                const std::size_t end_dashes = tail.find("-----", footer + 9);
+                if (end_dashes != std::string_view::npos) {
+                    advance = end_dashes + 5;
+                    replacement = "[REDACTED:PRIVATE_KEY]";
+                    return true;
+                }
+            }
+            // Truncated PEM key without footer: redact through end of input.
+            advance = tail.size();
+            replacement = "[REDACTED:PRIVATE_KEY]";
+            return true;
+        }
+    }
+
+    if (!is_boundary_before(in, pos)) {
+        return false;
+    }
+
+    // 2. Bearer <token> (>= 20 token chars)
+    if (tail.starts_with("Bearer ") || tail.starts_with("bearer ")) {
+        std::size_t k = 7;
+        while (k < tail.size() && is_secret_char(tail[k], true, true)) {
+            ++k;
+        }
+        if (k - 7 >= 20) {
+            advance = k;
+            replacement = "Bearer [REDACTED]";
+            return true;
+        }
+    }
+
+    // 3. OpenAI / Anthropic style sk-ant-... / sk-proj-... / sk-...
+    if (tail.starts_with("sk-ant-") || tail.starts_with("sk-proj-") || tail.starts_with("sk-")) {
+        const std::size_t pfx =
+            tail.starts_with("sk-ant-") ? 7 : (tail.starts_with("sk-proj-") ? 8 : 3);
+        const std::size_t min_body = tail.starts_with("sk-ant-") ? 16 : 20;
+        std::size_t k = pfx;
+        while (k < tail.size() && is_secret_char(tail[k], true, false)) {
+            ++k;
+        }
+        if (k - pfx >= min_body) {
+            advance = k;
+            replacement = "[REDACTED:API_KEY]";
+            return true;
+        }
+    }
+
+    // 4. GitHub tokens: ghp_/gho_/ghu_/ghs_/github_pat_
+    for (std::string_view pfx : {"github_pat_", "ghp_", "gho_", "ghu_", "ghs_"}) {
+        if (tail.starts_with(pfx)) {
+            std::size_t k = pfx.size();
+            while (k < tail.size() && is_secret_char(tail[k], false, false)) {
+                ++k;
+            }
+            if (k - pfx.size() >= 20) {
+                advance = k;
+                replacement = "[REDACTED:GITHUB_TOKEN]";
+                return true;
+            }
+        }
+    }
+
+    // 5. AWS access key IDs: AKIA/ASIA + 16 uppercase alnum
+    if ((tail.starts_with("AKIA") || tail.starts_with("ASIA")) && tail.size() >= 20) {
+        bool ok = true;
+        for (std::size_t k = 4; k < 20; ++k) {
+            const char ch = tail[k];
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && (tail.size() == 20 || !is_secret_char(tail[20], false, false))) {
+            advance = 20;
+            replacement = "[REDACTED:AWS_KEY]";
+            return true;
+        }
+    }
+
+    // 6. Slack tokens: xox[baprs]-...
+    if (tail.size() >= 21 && tail.starts_with("xox") && tail[4] == '-' &&
+        (tail[3] == 'b' || tail[3] == 'a' || tail[3] == 'p' || tail[3] == 'r' || tail[3] == 's')) {
+        std::size_t k = 5;
+        while (k < tail.size() && is_secret_char(tail[k], true, false)) {
+            ++k;
+        }
+        if (k - 5 >= 16) {
+            advance = k;
+            replacement = "[REDACTED:SLACK_TOKEN]";
+            return true;
+        }
+    }
+
+    // 7. Google API keys: AIza + 35 base64url chars
+    if (tail.starts_with("AIza") && tail.size() >= 39) {
+        std::size_t k = 4;
+        while (k < tail.size() && is_secret_char(tail[k], true, false)) {
+            ++k;
+        }
+        if (k - 4 == 35) {
+            advance = k;
+            replacement = "[REDACTED:GOOGLE_API_KEY]";
+            return true;
+        }
+    }
+
+    return false;
+}
+
 } // namespace
+
+std::string redact_secrets(std::string_view in) {
+    if (in.empty()) {
+        return {};
+    }
+    std::string out;
+    std::size_t last_copied = 0;
+    std::size_t i = 0;
+    while (i < in.size()) {
+        const char c = in[i];
+        if (c == '-' || c == 'B' || c == 'b' || c == 's' || c == 'g' || c == 'A' || c == 'x') {
+            std::size_t adv = 0;
+            std::string_view repl;
+            if (try_redact_at(in, i, adv, repl)) {
+                if (out.empty()) {
+                    out.reserve(in.size());
+                }
+                out.append(in.substr(last_copied, i - last_copied));
+                out.append(repl);
+                i += adv;
+                last_copied = i;
+                continue;
+            }
+        }
+        ++i;
+    }
+    if (last_copied == 0) {
+        return std::string(in);
+    }
+    out.append(in.substr(last_copied));
+    return out;
+}
 
 std::string default_event_log_path(const char* pinned, const char* home) {
     // An explicit path wins outright, so a harness can pin one run's trace to a known
@@ -360,13 +546,19 @@ OpenResult EventLogWriter::open(const EventLogOptions& opts) {
     if (!registry_claim(opts.path)) {
         return {false, "another EventLogWriter in this process already holds " + opts.path};
     }
-    const int fd = ::open(opts.path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    const int fd =
+        ::open(opts.path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         registry_release(opts.path);
         return {false, std::string("open failed: ") + std::strerror(errno)};
     }
     struct stat st {};
-    cur_bytes_ = (::fstat(fd, &st) == 0) ? static_cast<std::size_t>(st.st_size) : 0;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        registry_release(opts.path);
+        return {false, "event log path is not a regular file"};
+    }
+    cur_bytes_ = static_cast<std::size_t>(st.st_size);
     fd_ = fd;
     path_ = opts.path;
     max_bytes_ = opts.max_bytes_per_file;
@@ -384,7 +576,18 @@ void EventLogWriter::append(Event& ev, const Clock& clock) {
     ev.seq = next_seq_++;
     ev.wall_ns = to_ns(clock.wall());
     ev.mono_us = to_us(clock.mono());
-    const std::string line = serialize_event(ev);
+    // DLP pass on all non-token events before writing to disk. Only raw token-fragment
+    // events (`tok`/`token`) with non-UTF-8 byte fragments skip redaction so byte-faithful
+    // `__b64` streaming traces stay exact; all other events are redacted unconditionally so
+    // an invalid UTF-8 byte cannot bypass secret redaction.
+    const bool is_token_event = ev.kind == "tok" || ev.kind == "token";
+    Event safe = ev;
+    for (EventField& f : safe.fields) {
+        if (!is_token_event || is_valid_utf8(f.value)) {
+            f.value = redact_secrets(f.value);
+        }
+    }
+    const std::string line = serialize_event(safe);
     if (cur_bytes_ + line.size() > max_bytes_ && cur_bytes_ > 0) {
         rotate();
     }
@@ -406,9 +609,15 @@ void EventLogWriter::rotate() {
         }
         ::rename(path_.c_str(), rotated_path(path_, 1).c_str());
     }
-    fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd_ = ::open(path_.c_str(),
+                 O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     cur_bytes_ = 0;
-    ++rotations_;
+    if (fd_ >= 0) {
+        ++rotations_;
+    } else {
+        registry_release(path_);
+        path_.clear();
+    }
     if (fd_observer_) {
         fd_observer_(fd_);
     }

@@ -1769,7 +1769,11 @@ function renderAttachments() {
     x.setAttribute('role', 'button');
     x.setAttribute('tabindex', '0');
     x.setAttribute('aria-label', 'Remove attachment');
-    x.onclick = () => { attached.delete(id); renderAttachments(); };
+    x.onclick = () => {
+      if (a.thumb) { try { URL.revokeObjectURL(a.thumb); } catch (_) {} }
+      attached.delete(id);
+      renderAttachments();
+    };
     chip.appendChild(x);
     strip.appendChild(chip);
   }
@@ -1842,6 +1846,9 @@ const submit = () => {
   // The gap between those two used to leave only Send on screen while generation began.
   busy(true, 'Thinking', 'THINKING');
   api.postMessage({ kind: 'message', text: text || 'Look at this.', images: ready });
+  for (const a of attached.values()) {
+    if (a.thumb) { try { URL.revokeObjectURL(a.thumb); } catch (_) {} }
+  }
   attached.clear();
   renderAttachments();
   box.value = '';
@@ -2932,7 +2939,15 @@ window.addEventListener('message', (e) => {
   }
 
   if (kind === 'checklist') {
-    const items = JSON.parse(payload.items_json);
+    let items = [];
+    try {
+      const parsed = JSON.parse(payload.items_json);
+      if (Array.isArray(parsed)) {
+        items = parsed.filter((i) => i && typeof i === 'object');
+      }
+    } catch (_) {
+      items = [];
+    }
     const done = items.filter((i) => i.done).length;
     // A CHECKLIST THE READER FOLDED AWAY STAYS FOLDED. The card is rebuilt from scratch on
     // every \`plan\` call, and \`open = true\` was hardcoded into the rebuild -- so collapsing

@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,44 @@
 
 namespace lmp::platform {
 namespace {
+
+[[nodiscard]] bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Case-insensitive on purpose: macOS APFS/HFS+ defaults to case-insensitive matching, so
+// `.GIT/config` or `.MCP.JSON` must be blocked identically to `.git/config` / `.mcp.json`.
+[[nodiscard]] bool is_protected_control_path(const std::vector<std::string>& components) noexcept {
+    if (components.empty()) {
+        return false;
+    }
+    // Any nested `.git` component (submodules/worktrees) is always protected.
+    for (const std::string& c : components) {
+        if (ascii_ieq(c, ".git")) {
+            return true;
+        }
+    }
+    const std::string_view top = components.front();
+    return ascii_ieq(top, ".piper") || ascii_ieq(top, ".mcp.json") ||
+           ascii_ieq(top, ".agents") || ascii_ieq(top, ".cursor") ||
+           ascii_ieq(top, ".claude");
+}
+
+void clear_nonblock(int fd) noexcept {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+        (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+}
 
 [[nodiscard]] FsStatus classify_errno(int e) noexcept {
     switch (e) {
@@ -427,6 +466,7 @@ void apply_component(std::vector<std::string_view>& stack, std::string_view c, b
         ::close(fd);
         return out;
     }
+    clear_nonblock(fd);
     const auto size = static_cast<std::size_t>(st.st_size);
     if (size > max_bytes) {
         out.status = FsStatus::TooLarge;
@@ -441,6 +481,27 @@ void apply_component(std::vector<std::string_view>& stack, std::string_view c, b
         out.status = FsStatus::IoError;
         out.error = std::string(display_path) +
                     ": short read; the file changed under us or the device failed";
+        out.bytes.clear();
+        ::close(fd);
+        return out;
+    }
+    char extra = 0;
+    ssize_t more = 0;
+    do {
+        more = ::read(fd, &extra, 1);
+    } while (more < 0 && errno == EINTR);
+    if (more > 0) {
+        out.status = FsStatus::IoError;
+        out.error = std::string(display_path) +
+                    ": file grew during read; not returning a prefix";
+        out.bytes.clear();
+        ::close(fd);
+        return out;
+    }
+    if (more < 0) {
+        const int e = errno;
+        out.status = classify_errno(e);
+        out.error = std::string(display_path) + ": verify EOF: " + std::strerror(e);
         out.bytes.clear();
         ::close(fd);
         return out;
@@ -523,13 +584,21 @@ void apply_component(std::vector<std::string_view>& stack, std::string_view c, b
                 std::string(display_path) + ": is not a regular file"};
     }
     const int fd =
-        ::openat(parent_fd, leaf_string.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        ::openat(parent_fd, leaf_string.c_str(),
+                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         const int e = errno;
         return {classify_errno(e),
                 std::string(display_path) + ": open for version check: " +
                     std::strerror(e)};
     }
+    struct stat opened_st {};
+    if (::fstat(fd, &opened_st) != 0 || !S_ISREG(opened_st.st_mode)) {
+        ::close(fd);
+        return {FsStatus::InvalidPath,
+                std::string(display_path) + ": is not a regular file"};
+    }
+    clear_nonblock(fd);
     const std::string actual = sha256_hex_of_fd(fd);
     ::close(fd);
     if (actual.empty()) {
@@ -573,8 +642,9 @@ void apply_component(std::vector<std::string_view>& stack, std::string_view c, b
                 std::string(display_path) + ": inspect target: " + std::strerror(e)};
     }
 
+    // Mask out SUID/SGID/sticky bits (0777, not 07777) when preserving target permissions.
     const mode_t mode =
-        target_exists ? static_cast<mode_t>(target.st_mode & 07777) : mode_t{0644};
+        target_exists ? static_cast<mode_t>(target.st_mode & 0777) : mode_t{0644};
     int temp_fd = -1;
     std::string temp_name;
     for (int attempt = 0; attempt < 128; ++attempt) {
@@ -647,9 +717,25 @@ void apply_component(std::vector<std::string_view>& stack, std::string_view c, b
     }
 
     const std::string leaf_string(leaf);
-    if (::renameat(parent_fd, temp_name.c_str(), parent_fd, leaf_string.c_str()) != 0) {
+#if defined(__APPLE__)
+    const int rename_rc =
+        pre.expected_absent
+            ? ::renameatx_np(parent_fd, temp_name.c_str(), parent_fd, leaf_string.c_str(),
+                             RENAME_EXCL)
+            : ::renameat(parent_fd, temp_name.c_str(), parent_fd, leaf_string.c_str());
+#else
+    const int rename_rc =
+        ::renameat(parent_fd, temp_name.c_str(), parent_fd, leaf_string.c_str());
+#endif
+    if (rename_rc != 0) {
         const int e = errno;
         (void)::unlinkat(parent_fd, temp_name.c_str(), 0);
+        if (pre.expected_absent && e == EEXIST) {
+            return {FsStatus::Conflict,
+                    std::string(display_path) +
+                        ": expected_absent but the file already exists; read it before "
+                        "overwriting"};
+        }
         return {classify_errno(e),
                 std::string(display_path) + ": rename: " + std::strerror(e)};
     }
@@ -690,8 +776,17 @@ std::string_view to_string(FsStatus s) noexcept {
 }
 
 std::string content_sha256_hex(std::string_view data) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    std::size_t off = 0;
+    constexpr std::size_t kChunk = 1U << 30;
+    while (off < data.size()) {
+        const std::size_t n = std::min(kChunk, data.size() - off);
+        CC_SHA256_Update(&ctx, data.data() + off, static_cast<CC_LONG>(n));
+        off += n;
+    }
     std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
-    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest.data());
+    CC_SHA256_Final(digest.data(), &ctx);
     constexpr char kHex[] = "0123456789abcdef";
     std::string hex(digest.size() * 2, '\0');
     for (std::size_t i = 0; i < digest.size(); ++i) {
@@ -702,7 +797,7 @@ std::string content_sha256_hex(std::string_view data) {
 }
 
 FileContents read_file_whole(const std::string& path, std::size_t max_bytes) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         FileContents out;
         out.status = classify_errno(errno);
@@ -757,7 +852,8 @@ OpenedFile& OpenedFile::operator=(OpenedFile&& other) noexcept {
     return *this;
 }
 
-WorkspaceFs::WorkspaceFs(std::string root) {
+WorkspaceFs::WorkspaceFs(std::string root, ControlPathPolicy policy)
+    : control_policy_(policy) {
     char cwd[PATH_MAX];
     if (!root.empty() && root.front() == '/') {
         requested_root_ = lexically_normal(root);
@@ -788,6 +884,7 @@ WorkspaceFs::~WorkspaceFs() {
 
 WorkspaceFs::WorkspaceFs(WorkspaceFs&& other) noexcept
     : root_fd_(std::exchange(other.root_fd_, -1)),
+      control_policy_(other.control_policy_),
       requested_root_(std::move(other.requested_root_)),
       canonical_root_(std::move(other.canonical_root_)),
       setup_error_(std::move(other.setup_error_)) {}
@@ -800,6 +897,7 @@ WorkspaceFs& WorkspaceFs::operator=(WorkspaceFs&& other) noexcept {
         ::close(root_fd_);
     }
     root_fd_ = std::exchange(other.root_fd_, -1);
+    control_policy_ = other.control_policy_;
     requested_root_ = std::move(other.requested_root_);
     canonical_root_ = std::move(other.canonical_root_);
     setup_error_ = std::move(other.setup_error_);
@@ -821,6 +919,18 @@ ContainedPath WorkspaceFs::contained_path(std::string_view path) const {
         return {status, {}, {}, std::move(error)};
     }
     return {FsStatus::Ok, parsed.relative, parsed.absolute, {}};
+}
+
+bool WorkspaceFs::is_protected_write_path(std::string_view path) const {
+    if (control_policy_ != ControlPathPolicy::Protect) {
+        return false;
+    }
+    const ParsedPath parsed =
+        parse_workspace_path(requested_root_, canonical_root_, path);
+    if (!parsed.ok()) {
+        return false;
+    }
+    return is_protected_control_path(parsed.components);
 }
 
 OpenedFile WorkspaceFs::open_file_readonly(std::string_view path,
@@ -913,7 +1023,7 @@ FileContents WorkspaceFs::read_file_whole(std::string_view path,
         return {status, {}, std::move(error), 0};
     }
     const int fd = ::openat(parent, parsed.components.back().c_str(),
-                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         const int e = errno;
         ::close(parent);
@@ -937,6 +1047,11 @@ WriteResult WorkspaceFs::write_file_atomic(std::string_view path,
     if (parsed.components.empty()) {
         return {FsStatus::IsDirectory,
                 std::string(path) + ": workspace root is a directory"};
+    }
+    if (control_policy_ == ControlPathPolicy::Protect &&
+        is_protected_control_path(parsed.components)) {
+        return {FsStatus::PermissionDenied,
+                std::string(path) + ": refusing to write protected workspace control path"};
     }
     FsStatus status = FsStatus::IoError;
     std::string error;
@@ -1028,6 +1143,11 @@ RemoveResult WorkspaceFs::remove_file(std::string_view path,
         return {FsStatus::IsDirectory, 0,
                 std::string(path) + ": workspace root is a directory"};
     }
+    if (control_policy_ == ControlPathPolicy::Protect &&
+        is_protected_control_path(parsed.components)) {
+        return {FsStatus::PermissionDenied, 0,
+                std::string(path) + ": refusing to remove protected workspace control path"};
+    }
     FsStatus status = FsStatus::IoError;
     std::string error;
     const int parent =
@@ -1061,13 +1181,21 @@ RemoveResult WorkspaceFs::remove_file(std::string_view path,
     }
     if (!expected_version.empty()) {
         const int fd = ::openat(parent, parsed.components.back().c_str(),
-                                O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             const int e = errno;
             ::close(parent);
             return {classify_errno(e), 0,
                     std::string(path) + ": open for version check: " + std::strerror(e)};
         }
+        struct stat opened_st {};
+        if (::fstat(fd, &opened_st) != 0 || !S_ISREG(opened_st.st_mode)) {
+            ::close(fd);
+            ::close(parent);
+            return {FsStatus::InvalidPath, 0,
+                    std::string(path) + ": is not a regular file"};
+        }
+        clear_nonblock(fd);
         const std::string actual = sha256_hex_of_fd(fd);
         ::close(fd);
         if (actual.empty()) {

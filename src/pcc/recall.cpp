@@ -10,10 +10,12 @@ namespace {
 std::string format_time(TimeUs us) {
     const auto secs = static_cast<std::time_t>(us / 1000000);
     std::tm tm{};
-    gmtime_r(&secs, &tm);
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%SZ", &tm);
-    return buf;
+    if (gmtime_r(&secs, &tm) == nullptr) {
+        return "1970-01-01 00:00:00Z";
+    }
+    char buf[32]{};
+    const std::size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%SZ", &tm);
+    return n > 0 ? std::string(buf, n) : std::string("1970-01-01 00:00:00Z");
 }
 
 // One entry's prompt-facing form. The header is not decoration: the URI is how a caller
@@ -112,7 +114,7 @@ std::vector<bool> greedy(const Costs& costs, std::size_t budget) {
     std::vector<bool> included(costs.full.size(), false);
     std::size_t used = 0;
     for (std::size_t i = 0; i < costs.full.size(); ++i) {
-        if (used + costs.full_cost[i] > budget) {
+        if (costs.full_cost[i] > budget - used) {
             continue;
         }
         included[i] = true;
@@ -130,14 +132,21 @@ constexpr std::size_t kTailShare = 4;
 std::string build_tail(const Costs& costs, const std::vector<bool>& included,
                        const TokenCounter& count_tokens, std::size_t reserve,
                        std::size_t& listed, std::size_t& withheld) {
-    std::string tail = kTailHeader;
     std::size_t used = count_tokens(kTailHeader);
+    for (std::size_t i = 0; i < included.size(); ++i) {
+        if (!included[i]) {
+            ++withheld;
+        }
+    }
+    if (withheld == 0 || used > reserve) {
+        return {};
+    }
+    std::string tail = kTailHeader;
     for (std::size_t i = 0; i < included.size(); ++i) {
         if (included[i]) {
             continue;
         }
-        ++withheld;
-        if (used + costs.pointer_cost[i] > reserve) {
+        if (costs.pointer_cost[i] > reserve - used) {
             continue;
         }
         tail += costs.pointer[i];
@@ -145,10 +154,12 @@ std::string build_tail(const Costs& costs, const std::vector<bool>& included,
         ++listed;
     }
     if (listed < withheld) {
-        // Saying how many were dropped costs one line and is the difference between a
-        // truncated list and a misleading one.
-        tail += "- (" + std::to_string(withheld - listed) +
-                " further matches not listed; narrow the query or raise the budget)\n";
+        const std::string footer =
+            "- (" + std::to_string(withheld - listed) +
+            " further matches not listed; narrow the query or raise the budget)\n";
+        if (count_tokens(footer) <= reserve - used) {
+            tail += footer;
+        }
     }
     return tail;
 }

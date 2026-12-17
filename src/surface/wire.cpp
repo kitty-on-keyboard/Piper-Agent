@@ -44,11 +44,11 @@ std::string json_escape(std::string_view in) {
 }
 
 void reply_result(const std::string& id, const std::string& body) {
-    write_line(R"({"jsonrpc":"2.0","id":")" + id + R"(","result":)" + body + "}");
+    write_line(R"({"jsonrpc":"2.0","id":)" + json_escape(id) + R"(,"result":)" + body + "}");
 }
 
 void reply_error(const std::string& id, const std::string& message) {
-    write_line(R"({"jsonrpc":"2.0","id":")" + id + R"(","error":{"code":-32000,)" +
+    write_line(R"({"jsonrpc":"2.0","id":)" + json_escape(id) + R"(,"error":{"code":-32000,)" +
                R"("message":)" + json_escape(message) + "}}");
 }
 

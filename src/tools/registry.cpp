@@ -20,6 +20,7 @@
 #include <string_view>
 
 #include "src/pcc/diff.hpp"
+#include "src/platform/event_log.hpp"
 #include "src/platform/fs.hpp"
 #include "src/tools/apply_patch.hpp"
 #include "src/tools/edit_diagnostics.hpp"
@@ -356,23 +357,90 @@ bool definition_shaped(std::string_view line, std::string_view symbol) {
     return false;
 }
 
-// JSON string escape for tools_json -- the schema block, not a general serializer.
+// JSON string escape using platform::append_json_string (handles \r, \t, \b, \f, and
+// control bytes < 0x20 cleanly so MCP tool schemas cannot emit malformed JSON).
 void append_json_escaped(std::string& out, std::string_view in) {
-    for (char c : in) {
-        switch (c) {
-            case '"':
-                out += "\\\"";
+    std::string quoted;
+    quoted.reserve(in.size() + 2);
+    platform::append_json_string(quoted, in);
+    if (quoted.size() >= 2 && quoted.front() == '"' && quoted.back() == '"') {
+        out.append(quoted.data() + 1, quoted.size() - 2);
+    }
+}
+
+bool contains_ascii_ci(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    auto lower = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool ok = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (lower(haystack[i + j]) != lower(needle[j])) {
+                ok = false;
                 break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            default:
-                out += c;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+std::string shell_single_quote(std::string_view s) {
+    std::string out = "'";
+    for (const char c : s) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out.push_back(c);
         }
     }
+    out.push_back('\'');
+    return out;
+}
+
+std::string git_driver_disable_flags(const ExecutionGrant& grant,
+                                     const std::string& repo_root,
+                                     const ExecLimits& limits,
+                                     const model::CancelToken* cancel,
+                                     const SeatbeltOptions& sb_opts) {
+    // Fast path: if .git/config is readable and contains no filter/diff/include sections,
+    // no per-driver textconv/clean/smudge/process overrides can exist.
+    const fsx::WorkspaceFs ws(repo_root, fsx::ControlPathPolicy::AllowHost);
+    if (ws.valid()) {
+        const fsx::FileContents cfg = ws.read_file_whole(".git/config", 1U << 20);
+        if (cfg.ok() && !contains_ascii_ci(cfg.bytes, "filter") &&
+            !contains_ascii_ci(cfg.bytes, "diff") &&
+            !contains_ascii_ci(cfg.bytes, "include")) {
+            return {};
+        }
+    }
+    // Slow path (repo defines filter/diff/include or is a git worktree): query local keys
+    // with `git config --local` (never executes hooks, filters, or textconv) inside the
+    // read-only, network-denied sandbox and override every dangerous driver key to empty.
+    const ExecOutcome probe = run_sandboxed(
+        grant,
+        "git -c core.fsmonitor=false -c core.hooksPath=/dev/null config --local --name-only "
+        "--get-regexp '^(filter|diff)\\..*\\.(clean|smudge|process|textconv|command)$' 2>/dev/null || true",
+        repo_root, repo_root, limits, cancel, &sb_opts);
+    if (!probe.output.empty()) {
+        std::string flags;
+        std::size_t pos = 0;
+        while (pos < probe.output.size()) {
+            const std::size_t nl = probe.output.find('\n', pos);
+            const std::size_t end = nl == std::string::npos ? probe.output.size() : nl;
+            std::string_view key(probe.output.data() + pos, end - pos);
+            while (!key.empty() && (key.back() == '\r' || key.back() == ' ')) {
+                key.remove_suffix(1);
+            }
+            if (!key.empty() && key.find('\0') == std::string_view::npos) {
+                flags += " -c " + shell_single_quote(std::string(key) + "=");
+            }
+            pos = nl == std::string::npos ? probe.output.size() : nl + 1;
+        }
+        return flags;
+    }
+    return {};
 }
 
 } // namespace
@@ -419,17 +487,27 @@ void Registry::set_think_blocks(std::vector<ThinkBlock> blocks) {
 }
 
 ToolResult Registry::run_git(const std::string& args, int approved_tier) {
-    // Read-only git still runs in the jail: `git` reads config from outside the
-    // workspace, and T1 allows reads. Disable config-driven command hooks (fsmonitor,
-    // external diff, hooks, credential helpers) so an untrusted repo's .git/config
-    // cannot trigger arbitrary execution from read-only status/diff calls.
-    const ExecutionGrant grant = grant_execution(tier_for(approved_tier));
+    // Read-only git always runs inside a read-only, network-denied jail (never T3):
+    // clamp T3 down to T1_Seatbelt, disable fsmonitor/hooks/external-diff/pager/credential
+    // helpers, and neutralize any repo-local filter.*/diff.* drivers before invoking git.
+    SandboxTier effective_tier = tier_for(approved_tier);
+    if (effective_tier == SandboxTier::T3_HostUnsandboxed) {
+        effective_tier = SandboxTier::T1_Seatbelt;
+    }
+    const ExecutionGrant grant = grant_execution(effective_tier);
     const ExecLimits limits{30, 30, 2LL << 30, 256, 64, ctx_.max_result_bytes};
+    SeatbeltOptions sb_opts;
+    sb_opts.read_only_workspace = true;
+    sb_opts.deny_network = true;
+    const std::string driver_flags =
+        git_driver_disable_flags(grant, ctx_.root, limits, cancel_token_, sb_opts);
     const std::string cmd =
         "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
-        "-c diff.external= -c core.pager=cat -c credential.helper= " + args;
+        "-c diff.external= -c core.pager=cat -c credential.helper= "
+        "-c protocol.file.allow=user" +
+        driver_flags + " " + args;
     const ExecOutcome o =
-        run_sandboxed(grant, cmd, ctx_.root, ctx_.root, limits, cancel_token_);
+        run_sandboxed(grant, cmd, ctx_.root, ctx_.root, limits, cancel_token_, &sb_opts);
 
     if (o.status == Status::Cancelled) {
         return ToolResult::cancelled(o.output.empty() ? "cancelled" : o.output);
@@ -546,8 +624,9 @@ std::string Registry::tools_json(const std::function<bool(const ToolDecl&)>& inc
         if (!include(d)) {
             continue;
         }
-        out += "\n{\"type\": \"function\", \"function\": {\"name\": \"" + d.name +
-               "\", \"description\": \"";
+        out += "\n{\"type\": \"function\", \"function\": {\"name\": \"";
+        append_json_escaped(out, d.name);
+        out += "\", \"description\": \"";
         append_json_escaped(out, d.description);
         out += "\", \"parameters\": {\"type\": \"object\", \"properties\": {";
         bool first = true;
@@ -563,7 +642,9 @@ std::string Registry::tools_json(const std::function<bool(const ToolDecl&)>& inc
                                     : p.type == ParamType::Array   ? "array"
                                     : p.type == ParamType::Json    ? "object"
                                                                    : "string";
-            out += "\"" + p.name + "\": {";
+            out += "\"";
+            append_json_escaped(out, p.name);
+            out += "\": {";
             if (p.nullable && p.type != ParamType::Json) {
                 out += "\"type\": [\"";
                 out += base_type;
@@ -610,7 +691,9 @@ std::string Registry::tools_json(const std::function<bool(const ToolDecl&)>& inc
             out += "}";
             if (p.required) {
                 required += required.empty() ? "" : ", ";
-                required += "\"" + p.name + "\"";
+                required += "\"";
+                append_json_escaped(required, p.name);
+                required += "\"";
             }
         }
         out += "}, \"required\": [" + required + "]}}}";
@@ -1162,10 +1245,14 @@ Registry::Registry(WorkspaceContext ctx)
                         "; continue with read_slice(path, " +
                         std::to_string(stopped_at) + ", ...)]\n";
             }
-            // Whole-file digest: the slice is a view, but the concurrency claim is on the
-            // file bytes replace_in_file / write_file will touch.
+            // Whole-file digest: the slice is a view, so mark whole_file=true ONLY when
+            // the slice actually showed the complete file from line 1 through EOF. That
+            // lets replace_in_file work on large files while preventing a partial slice
+            // from satisfying write_file's whole-file read-before-write guard.
+            const bool saw_whole_file =
+                start == 1 && stopped_at == 0 && at >= f.bytes.size();
             const std::string version = fsx::content_sha256_hex(f.bytes);
-            note_read_version(resolved.absolute, f.bytes);
+            note_read_version(resolved.absolute, f.bytes, saw_whole_file);
             return measured_read(
                 ToolResult::okay(with_content_version(std::move(outp), version)),
                 f.bytes.size());
@@ -1489,6 +1576,10 @@ Registry::Registry(WorkspaceContext ctx)
             if (!resolved.ok()) {
                 return contained_failure(path, resolved);
             }
+            if (const std::string scope_err = write_scope_error(resolved.relative);
+                !scope_err.empty()) {
+                return ToolResult::refused(scope_err);
+            }
             fsx::WritePrecondition pre;
             const std::string_view content = *get(p, "content");
             // Presence, not would_overwrite_existing: an empty file still exists, so a
@@ -1512,7 +1603,7 @@ Registry::Registry(WorkspaceContext ctx)
                         std::to_string(content.size()) +
                         " bytes; nothing was written and the file is unchanged.");
                 }
-                pre.expected_version = resolve_expected_version(resolved.absolute, p);
+                pre.expected_version = resolve_expected_version(resolved.absolute, p, true);
                 if (pre.expected_version.empty()) {
                     return need_read_before_write(path);
                 }
@@ -1609,6 +1700,10 @@ Registry::Registry(WorkspaceContext ctx)
             if (!resolved.ok()) {
                 return contained_failure(path, resolved);
             }
+            if (const std::string scope_err = write_scope_error(resolved.relative);
+                !scope_err.empty()) {
+                return ToolResult::refused(scope_err);
+            }
             fsx::WritePrecondition pre;
             const fsx::FileContents cur =
                 workspace_fs_.read_file_whole(path, ctx_.max_read_bytes);
@@ -1628,7 +1723,7 @@ Registry::Registry(WorkspaceContext ctx)
                         std::to_string(content.size()) +
                         " bytes; nothing was written and the file is unchanged.");
                 }
-                pre.expected_version = resolve_expected_version(resolved.absolute, p);
+                pre.expected_version = resolve_expected_version(resolved.absolute, p, true);
                 if (pre.expected_version.empty()) {
                     return need_read_before_write(path);
                 }
@@ -1828,6 +1923,17 @@ Registry::Registry(WorkspaceContext ctx)
                 if (!resolved.ok()) {
                     return contained_failure(op.path, resolved);
                 }
+                // Check control-path protection and task write scope up front across every
+                // file in the patch so a refused later op never leaves earlier ops applied.
+                if (workspace_fs_.is_protected_write_path(resolved.relative)) {
+                    return ToolResult::refused(
+                        resolved.relative +
+                        ": refusing to modify protected workspace control path");
+                }
+                if (const std::string scope_err = write_scope_error(resolved.relative);
+                    !scope_err.empty()) {
+                    return ToolResult::refused(scope_err);
+                }
                 resolved_by_path.emplace(op.path, resolved);
                 const fsx::FileContents f =
                     workspace_fs_.read_file_whole(op.path, ctx_.max_read_bytes);
@@ -1905,6 +2011,10 @@ Registry::Registry(WorkspaceContext ctx)
                     pre.expected_absent = true;
                 }
                 if (ch.delete_file) {
+                    if (const std::string scope_err = write_scope_error(resolved.relative);
+                        !scope_err.empty()) {
+                        return ToolResult::refused(scope_err);
+                    }
                     const fsx::RemoveResult removed =
                         workspace_fs_.remove_file(ch.path, pre.expected_version);
                     if (removed.status == fsx::FsStatus::Conflict) {
@@ -1974,14 +2084,7 @@ Registry::Registry(WorkspaceContext ctx)
                 if (i) {
                     r.structured_json += ",";
                 }
-                r.structured_json += "\"";
-                for (char c : ok_paths[i]) {
-                    if (c == '"' || c == '\\') {
-                        r.structured_json += '\\';
-                    }
-                    r.structured_json += c;
-                }
-                r.structured_json += "\"";
+                platform::append_json_string(r.structured_json, ok_paths[i]);
             }
             r.structured_json += "]";
             return r;
@@ -2007,6 +2110,10 @@ Registry::Registry(WorkspaceContext ctx)
             const fsx::ContainedPath resolved = workspace_fs_.contained_path(path);
             if (!resolved.ok()) {
                 return contained_failure(path, resolved);
+            }
+            if (const std::string scope_err = write_scope_error(resolved.relative);
+                !scope_err.empty()) {
+                return ToolResult::refused(scope_err);
             }
             fsx::FileContents f =
                 workspace_fs_.read_file_whole(path, ctx_.max_read_bytes);
@@ -2066,6 +2173,10 @@ Registry::Registry(WorkspaceContext ctx)
             const fsx::ContainedPath resolved = workspace_fs_.contained_path(path);
             if (!resolved.ok()) {
                 return contained_failure(path, resolved);
+            }
+            if (const std::string scope_err = write_scope_error(resolved.relative);
+                !scope_err.empty()) {
+                return ToolResult::refused(scope_err);
             }
             const std::string expected = resolve_expected_version(resolved.absolute, p);
             if (expected.empty()) {
@@ -2137,8 +2248,15 @@ Registry::Registry(WorkspaceContext ctx)
                                     1024,
                                     256,
                                     4U << 20};
-            ExecOutcome o =
-                run_sandboxed(grant, cmd, ctx_.root, ctx_.root, limits, cancel_token_);
+            SeatbeltOptions sb_opts;
+            sb_opts.allowed_write_paths = allowed_write_paths_;
+            sb_opts.denied_write_paths = denied_write_paths_;
+            const SeatbeltOptions* sb_ptr =
+                (!sb_opts.allowed_write_paths.empty() || !sb_opts.denied_write_paths.empty())
+                    ? &sb_opts
+                    : nullptr;
+            ExecOutcome o = run_sandboxed(grant, cmd, ctx_.root, ctx_.root, limits,
+                                          cancel_token_, sb_ptr);
 
             ToolResult r;
             r.status = o.status;
@@ -2151,13 +2269,16 @@ Registry::Registry(WorkspaceContext ctx)
                 r.summary = o.output;
                 return r;
             }
+            // Redact high-confidence secrets from shell output before compacting into
+            // model context or spooling to disk (DLP).
+            const std::string safe_output = platform::redact_secrets(o.output);
             // Compact through the cookoff-merged triage engine (S6.2): anchors first,
             // own-code beats system headers, never head-truncate.
-            r.summary = log_triage::compact(o.output, ctx_.max_result_bytes);
+            r.summary = log_triage::compact(safe_output, ctx_.max_result_bytes);
             r.exit_code = o.exit_code;
             // Structured triage from the FULL log (counts/paths may sit outside the compact
             // budget). Attached as a short annotation — never replaces the compacted body.
-            const log_triage::StructuredTriage triage = log_triage::analyze(o.output);
+            const log_triage::StructuredTriage triage = log_triage::analyze(safe_output);
             const std::string triage_note = log_triage::format_annotation(triage);
             if (o.wall_clock_killed) {
                 r.error_class = ErrorClass::Transient;
@@ -2175,15 +2296,15 @@ Registry::Registry(WorkspaceContext ctx)
                 r.summary = "[exit " + std::to_string(o.exit_code) + "]\n" + r.summary;
             }
             // Spool the full output when compaction dropped anything (S14).
-            if (o.output.size() > r.summary.size() && !ctx_.spool_dir.empty()) {
+            if (safe_output.size() > r.summary.size() && !ctx_.spool_dir.empty()) {
                 const std::string requested_spool =
                     ctx_.spool_dir + "/shell_" +
-                    std::to_string(reinterpret_cast<std::uintptr_t>(&o) ^ o.output.size()) +
+                    std::to_string(reinterpret_cast<std::uintptr_t>(&o) ^ safe_output.size()) +
                     ".log";
                 const fsx::ContainedPath spool =
                     workspace_fs_.contained_path(requested_spool);
                 if (spool.ok() &&
-                    workspace_fs_.write_file_atomic(spool.relative, o.output).ok()) {
+                    workspace_fs_.write_file_atomic(spool.relative, safe_output).ok()) {
                     r.artifacts.push_back(spool.absolute);
                 }
             }
@@ -2194,7 +2315,7 @@ Registry::Registry(WorkspaceContext ctx)
             // signature is one line inside a manifest dump that log_triage may well have
             // elided. After the spool decision, so appending it cannot make the summary
             // look long enough to skip spooling the output it is explaining.
-            r.summary += nested_sandbox_note(o.output, cmd);
+            r.summary += nested_sandbox_note(safe_output, cmd);
             // What actually ran, when it was not what was asked for. Said even on
             // SUCCESS: a command that quietly ran differently is how a model comes to
             // believe something about its environment that is not true, and the next

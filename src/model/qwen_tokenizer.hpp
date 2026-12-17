@@ -38,7 +38,7 @@ namespace lmp::model {
 using TokenId = std::int32_t;
 inline constexpr TokenId kInvalidToken = -1;
 
-enum class Family : std::uint8_t { Qwen3 };
+enum class Family : std::uint8_t { Qwen3, Qwen4 };
 
 struct LoadStatus {
     bool ok = false;
@@ -66,6 +66,7 @@ struct SpecialIds {
     TokenId image_pad = kInvalidToken;
 
     [[nodiscard]] bool complete() const noexcept;
+    [[nodiscard]] bool complete_for(Family family) const noexcept;
     // Whether this checkpoint can be handed an image at all.
     [[nodiscard]] bool has_vision() const noexcept {
         return vision_start != kInvalidToken && vision_end != kInvalidToken &&

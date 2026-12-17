@@ -10,6 +10,7 @@ void MtpProposer::cancel_draft(SpecForward& fwd) {
         fwd.mtp_trim(round_appended_);
     }
     round_appended_ = 0;
+    seeded_this_round_ = false;
     has_seed_ = false;
     seed_hidden_.clear();
     drafted_.clear();
@@ -17,6 +18,7 @@ void MtpProposer::cancel_draft(SpecForward& fwd) {
 
 void MtpProposer::reset() {
     round_appended_ = 0;
+    seeded_this_round_ = false;
     has_seed_ = false;
     seed_token_ = 0;
     seed_hidden_.clear();
@@ -28,6 +30,7 @@ std::vector<TokenId> MtpProposer::propose(std::span<const TokenId> context,
                                           std::size_t max_draft, SpecForward& fwd) {
     drafted_.clear();
     round_appended_ = 0;
+    seeded_this_round_ = false;
     const std::size_t want = std::min(max_draft, draft_len());
     if (!fwd.has_mtp() || want == 0) {
         return {};
@@ -52,6 +55,7 @@ std::vector<TokenId> MtpProposer::propose(std::span<const TokenId> context,
         h_prev = seed_hidden_;
         drafted_.push_back(tok);
         has_seed_ = false;
+        seeded_this_round_ = true;
     } else {
         if (context.empty()) {
             return {};
@@ -79,24 +83,35 @@ void MtpProposer::settle(std::size_t accepted, std::span<const TokenId> committe
         return;
     }
 
-    // Only this round's appends are speculative. `accepted` counts drafted tokens the
-    // target kept; anything the head appended beyond that describes a continuation that
-    // did not happen and has to come back off its cache.
-    const std::size_t keep = std::min(accepted, round_appended_);
-    const std::size_t trim = round_appended_ - keep;
-    if (trim > 0) {
-        fwd.mtp_trim(trim);
-    }
-    round_appended_ = 0;
+    const bool was_seeded = seeded_this_round_;
+    seeded_this_round_ = false;
 
     if (committed.empty()) {
-        // Total rejection: nothing to seed from, and the next round starts cold from the
-        // target's own hidden. Dropping the seed matters -- keeping a stale one would
-        // draft from a position the target never reached.
+        // Total rejection / abandoned block: trim every speculative append this round made
+        // and drop the seed so the next round starts cold from the target's own hidden.
+        if (round_appended_ > 0) {
+            fwd.mtp_trim(round_appended_);
+        }
+        round_appended_ = 0;
         has_seed_ = false;
         seed_hidden_.clear();
         return;
     }
+
+    // Only this round's appends are speculative.
+    // - Seeded round: round_appended_ slots hold drafted_[0 .. round_appended_ - 1].
+    // - Cold round:   slot 0 holds context.back() (already committed before this round),
+    //                 and slots 1 .. round_appended_ - 1 hold drafted_[0 .. round_appended_ - 2].
+    const std::size_t drafted_appended =
+        was_seeded ? round_appended_ : (round_appended_ > 0 ? round_appended_ - 1 : 0);
+    const std::size_t keep_drafts = std::min(accepted, drafted_appended);
+    const std::size_t keep_entries =
+        was_seeded ? keep_drafts : (round_appended_ > 0 ? 1 + keep_drafts : 0);
+    const std::size_t trim = round_appended_ - keep_entries;
+    if (trim > 0) {
+        fwd.mtp_trim(trim);
+    }
+    round_appended_ = 0;
 
     // Verification hidden rows, indexed so that verify[i] is the target's hidden at the
     // position that PREDICTED drafted[i].
@@ -124,11 +139,12 @@ void MtpProposer::settle(std::size_t accepted, std::span<const TokenId> committe
     }
 
     // Catch the head up on everything the target committed that it has not already
-    // forwarded: the accepted drafts past `keep`, then the bonus token. Each pairs with
-    // the TARGET's hidden at that position, not with the head's own output -- these are
-    // independent steps, not a chain.
+    // forwarded: the accepted drafts past `keep_drafts`, then the bonus token. Each pairs
+    // with the TARGET's hidden at that position, not with the head's own output -- these
+    // are independent steps, not a chain.
     std::vector<float> h_last;
-    for (std::size_t i = keep; i < accepted && i < drafted_.size() && i < verify.size(); ++i) {
+    for (std::size_t i = keep_drafts; i < accepted && i < drafted_.size() && i < verify.size();
+         ++i) {
         std::vector<float> h_next;
         fwd.mtp_step(drafted_[i], *verify[i], h_next);
         if (h_next.empty()) {

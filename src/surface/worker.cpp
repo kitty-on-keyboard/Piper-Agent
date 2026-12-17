@@ -27,10 +27,207 @@
 
 #include <nlohmann/json.hpp>
 
+#include "src/platform/fs.hpp"
 #include "src/tools/log_triage.hpp"
+#include "src/tools/sandbox.hpp"
+
+extern char** environ;
 
 namespace lmp::surface::worker {
 namespace {
+
+constexpr const char* kSafeGitPrefix =
+    "git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= "
+    "-c core.pager=cat -c credential.helper= -c protocol.file.allow=user -c core.symlinks=false ";
+
+bool contains_ascii_ci_worker(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    auto lower = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool ok = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (lower(haystack[i + j]) != lower(needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+std::string shell_sq_worker(std::string_view s) {
+    std::string out = "'";
+    for (const char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+bool run_git_sandboxed(const std::string& git_args, const std::string& cwd,
+                       double timeout_s, int& exit_code, std::string& out) {
+    tools::SeatbeltOptions sb;
+    sb.read_only_workspace = true;
+    sb.deny_network = true;
+    const int sec = std::max(1, static_cast<int>(std::ceil(timeout_s)));
+    const tools::ExecLimits limits{sec, sec, 2LL << 30, 256, 64, 8U << 20};
+    const tools::ExecutionGrant grant = tools::grant_execution(tools::SandboxTier::T1_Seatbelt);
+
+    std::string driver_flags;
+    const platform::WorkspaceFs wfs(cwd, platform::ControlPathPolicy::AllowHost);
+    bool need_probe = true;
+    if (wfs.valid()) {
+        const platform::FileContents cfg = wfs.read_file_whole(".git/config", 1U << 20);
+        if (cfg.ok() && !contains_ascii_ci_worker(cfg.bytes, "filter") &&
+            !contains_ascii_ci_worker(cfg.bytes, "diff") &&
+            !contains_ascii_ci_worker(cfg.bytes, "include")) {
+            need_probe = false;
+        }
+    }
+    if (need_probe) {
+        const tools::ExecOutcome probe = tools::run_sandboxed(
+            grant,
+            "git -c core.fsmonitor=false -c core.hooksPath=/dev/null config --local --name-only "
+            "--get-regexp '^(filter|diff)\\..*\\.(clean|smudge|process|textconv|command)$' 2>/dev/null || true",
+            cwd, cwd, limits, nullptr, &sb);
+        std::size_t pos = 0;
+        while (pos < probe.output.size()) {
+            const std::size_t nl = probe.output.find('\n', pos);
+            const std::size_t end = nl == std::string::npos ? probe.output.size() : nl;
+            std::string_view key(probe.output.data() + pos, end - pos);
+            while (!key.empty() && (key.back() == '\r' || key.back() == ' ')) {
+                key.remove_suffix(1);
+            }
+            if (!key.empty() && key.find('\0') == std::string_view::npos) {
+                driver_flags += " -c " + shell_sq_worker(std::string(key) + "=");
+            }
+            pos = nl == std::string::npos ? probe.output.size() : nl + 1;
+        }
+    }
+
+    const std::string cmd = std::string(kSafeGitPrefix) + driver_flags + " " + git_args;
+    const tools::ExecOutcome res =
+        tools::run_sandboxed(grant, cmd, cwd, cwd, limits, nullptr, &sb);
+    out = res.output;
+    exit_code = res.exit_code;
+    return res.status != tools::Status::Refused && res.status != tools::Status::Timeout;
+}
+
+bool is_valid_task_id(std::string_view id) {
+    if (id.empty() || id.size() > 128) return false;
+    if (id == "." || id == ".." || id.find("..") != std::string_view::npos) return false;
+    for (const char c : id) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool ok = std::isalnum(uc) != 0 || c == '.' || c == '_' || c == '-' ||
+                        c == ':' || c == '@';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool is_loopback_webhook_url(std::string_view url) {
+    if (url.empty() || url.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos) {
+        return false;
+    }
+    std::string_view rest;
+    if (url.rfind("http://", 0) == 0) {
+        rest = url.substr(7);
+    } else if (url.rfind("https://", 0) == 0) {
+        rest = url.substr(8);
+    } else {
+        return false;
+    }
+    const std::size_t stop = rest.find_first_of("/?#");
+    const std::string_view authority =
+        stop == std::string_view::npos ? rest : rest.substr(0, stop);
+    if (authority.empty() || authority.find('@') != std::string_view::npos ||
+        authority.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    std::string_view host;
+    std::string_view port;
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos) return false;
+        host = authority.substr(0, close + 1);
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') return false;
+            port = authority.substr(close + 2);
+        }
+    } else {
+        const std::size_t colon = authority.find(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+            port = authority.substr(colon + 1);
+        } else {
+            host = authority;
+        }
+    }
+    if (!port.empty()) {
+        unsigned long pval = 0;
+        for (const char c : port) {
+            if (c < '0' || c > '9') return false;
+            pval = pval * 10 + static_cast<unsigned long>(c - '0');
+            if (pval > 65535) return false;
+        }
+        if (pval == 0) return false;
+    }
+    std::string lower_host(host);
+    for (char& c : lower_host) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "[::1]";
+}
+
+std::vector<std::string> build_worker_child_env(const std::string& tmp_dir) {
+    static constexpr std::string_view kAllowExact[] = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+        "LANG", "TZ", "TERM", "COLORTERM", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE",
+        "DEVELOPER_DIR", "SDKROOT", "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS",
+        "CPPFLAGS", "CMAKE_PREFIX_PATH", "CMAKE_OSX_DEPLOYMENT_TARGET",
+        "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "GOCACHE",
+        "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8",
+        "NODE_ENV", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+        "ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS", "MallocNanoZone",
+    };
+    std::vector<std::string> env;
+    bool has_tmpdir = false;
+    if (environ != nullptr) {
+        for (char* const* e = environ; *e != nullptr; ++e) {
+            const std::string_view kv(*e);
+            const std::size_t eq = kv.find('=');
+            if (eq == std::string_view::npos || eq == 0) continue;
+            const std::string_view key = kv.substr(0, eq);
+            bool ok = false;
+            for (const std::string_view a : kAllowExact) {
+                if (key == a) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok && ((key.size() > 3 && key.substr(0, 3) == "LC_") ||
+                        (key.size() > 4 && key.substr(0, 4) == "XDG_"))) {
+                ok = true;
+            }
+            if (!ok) continue;
+            if (key == "TMPDIR" && !tmp_dir.empty()) {
+                env.push_back("TMPDIR=" + tmp_dir);
+                has_tmpdir = true;
+            } else {
+                env.emplace_back(kv);
+            }
+        }
+    }
+    if (!has_tmpdir && !tmp_dir.empty()) {
+        env.push_back("TMPDIR=" + tmp_dir);
+    }
+    return env;
+}
 
 std::string expand_user(const std::string& path) {
     if (path.empty()) return path;
@@ -61,7 +258,7 @@ struct CmdOutcome {
 };
 
 CmdOutcome run_cmd_captured(const std::string& cmd, const std::string& cwd, double timeout_s,
-                            const CmdCapture& capture) {
+                            const CmdCapture& capture, bool sandboxed = false) {
     CmdOutcome out;
 
     int pipefd[2];
@@ -69,6 +266,44 @@ CmdOutcome run_cmd_captured(const std::string& cmd, const std::string& cwd, doub
         out.output = "pipe() failed";
         return out;
     }
+    (void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+    // Prepare sandbox profile, command rewrite, argv, and scrubbed env BEFORE fork()
+    // so the child performs only async-signal-safe syscalls before execve().
+    std::string effective_cmd = cmd;
+    std::string profile;
+    std::string tmp_dir;
+    if (sandboxed && !cwd.empty()) {
+        const std::string rewritten = tools::t1_compat_rewrite(effective_cmd);
+        if (!rewritten.empty()) {
+            effective_cmd = rewritten;
+        }
+        profile = tools::seatbelt_profile(cwd);
+        tmp_dir = cwd + "/.lmp_tmp";
+        (void)::mkdir(tmp_dir.c_str(), 0700);
+    }
+    std::vector<std::string> env_storage = build_worker_child_env(tmp_dir);
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (std::string& s : env_storage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+
+    std::string exec_path = (sandboxed && !profile.empty()) ? "/usr/bin/sandbox-exec" : "/bin/sh";
+    std::vector<std::string> argv_storage;
+    if (sandboxed && !profile.empty()) {
+        argv_storage = {"sandbox-exec", "-p", profile, "/bin/sh", "-c", effective_cmd};
+    } else {
+        argv_storage = {"sh", "-c", effective_cmd};
+    }
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (std::string& s : argv_storage) {
+        argv.push_back(s.data());
+    }
+    argv.push_back(nullptr);
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -80,6 +315,13 @@ CmdOutcome run_cmd_captured(const std::string& cmd, const std::string& cwd, doub
 
     if (pid == 0) {
         ::close(pipefd[0]);
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) {
+                ::close(devnull);
+            }
+        }
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[1]);
@@ -90,9 +332,10 @@ CmdOutcome run_cmd_captured(const std::string& cmd, const std::string& cwd, doub
             }
         }
         ::setpgid(0, 0);
-        ::execlp("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
+        ::execve(exec_path.c_str(), argv.data(), envp.data());
         ::_exit(127);
     }
+    ::setpgid(pid, pid);
     out.spawned = true;
 
     ::close(pipefd[1]);
@@ -134,6 +377,7 @@ CmdOutcome run_cmd_captured(const std::string& cmd, const std::string& cwd, doub
         if (timeout_s > 0 && elapsed >= timeout_s) {
             out.timed_out = true;
             ::kill(-pid, SIGKILL);
+            ::kill(pid, SIGKILL);
             break;
         }
 
@@ -210,17 +454,6 @@ std::string format_seconds(double seconds) {
     return std::to_string(static_cast<long long>(seconds + 0.5)) + "s";
 }
 
-bool run_cmd(const std::string& cmd, const std::string& cwd, double timeout_s,
-             int& exit_code, std::string& output) {
-    CmdOutcome o = run_cmd_captured(cmd, cwd, timeout_s, CmdCapture{});
-    exit_code = o.exit_code;
-    output = std::move(o.output);
-    if (o.timed_out) {
-        output += "\n[timeout after " + std::to_string(timeout_s) + "s]";
-    }
-    return o.spawned && !o.timed_out;
-}
-
 } // namespace
 
 std::optional<TaskPacket> load_packet(const std::string& path_in, std::string& error) {
@@ -277,6 +510,10 @@ std::optional<TaskPacket> load_packet(const std::string& path_in, std::string& e
         return std::nullopt;
     }
     packet.id = j["id"].get<std::string>();
+    if (!is_valid_task_id(packet.id)) {
+        error = "task.json `id` contains disallowed characters or path traversal";
+        return std::nullopt;
+    }
 
     if (!j.contains("cwd") || !j["cwd"].is_string() || j["cwd"].get<std::string>().empty()) {
         error = "task.json missing `cwd`";
@@ -391,11 +628,26 @@ std::optional<TaskPacket> load_packet(const std::string& path_in, std::string& e
 
     if (j.contains("result_path") && j["result_path"].is_string() && !j["result_path"].get<std::string>().empty()) {
         std::string rp = expand_user(j["result_path"].get<std::string>());
+        if (rp.find('\0') != std::string::npos) {
+            error = "result_path contains NUL byte";
+            return std::nullopt;
+        }
         std::filesystem::path p_res(rp);
+        for (const auto& part : p_res) {
+            if (part == "..") {
+                error = "result_path must not contain '..' traversal";
+                return std::nullopt;
+            }
+        }
         if (!p_res.is_absolute()) {
             p_res = std::filesystem::path(task_dir) / p_res;
         }
-        packet.result_path = p_res.string();
+        struct stat rst {};
+        if (::lstat(p_res.c_str(), &rst) == 0 && S_ISLNK(rst.st_mode)) {
+            error = "result_path must not be a symlink";
+            return std::nullopt;
+        }
+        packet.result_path = p_res.lexically_normal().string();
     } else {
         packet.result_path = (std::filesystem::path(task_dir) / "result.json").string();
     }
@@ -510,6 +762,101 @@ std::optional<TaskPacket> load_packet(const std::string& path_in, std::string& e
     };
     if (!parse_skills("skills") || !parse_skills("preload_skills")) {
         return std::nullopt;
+    }
+
+    auto parse_scope_array = [&](const std::string& key, std::vector<std::string>& dst) {
+        if (!j.contains(key)) {
+            return true;
+        }
+        if (!j[key].is_array()) {
+            error = key + " must be an array of paths";
+            return false;
+        }
+        for (const auto& item : j[key]) {
+            if (!item.is_string()) {
+                error = key + " elements must be strings";
+                return false;
+            }
+            const std::string s = item.get<std::string>();
+            if (!s.empty()) {
+                dst.push_back(s);
+            }
+        }
+        return true;
+    };
+    if (!parse_scope_array("allowed_write_paths", packet.allowed_write_paths) ||
+        !parse_scope_array("denied_write_paths", packet.denied_write_paths)) {
+        return std::nullopt;
+    }
+
+    // Extract explicit repo-relative paths from `DO NOT TOUCH:` lines in the brief so
+    // brief-level scope boundaries are enforced at runtime, not just suggested in prose.
+    {
+        auto extract_paths = [](std::string_view text, std::vector<std::string>& out) {
+            std::size_t i = 0;
+            while (i < text.size()) {
+                while (i < text.size() &&
+                       (text[i] == ' ' || text[i] == '\t' || text[i] == ',' || text[i] == ';' ||
+                        text[i] == '`' || text[i] == '(' || text[i] == ')')) {
+                    ++i;
+                }
+                const std::size_t start = i;
+                while (i < text.size() && text[i] != ' ' && text[i] != '\t' && text[i] != ',' &&
+                       text[i] != ';' && text[i] != '`' && text[i] != '(' && text[i] != ')') {
+                    ++i;
+                }
+                if (i <= start) continue;
+                std::string_view tok = text.substr(start, i - start);
+                while (!tok.empty() && (tok.back() == '.' || tok.back() == ':' || tok.back() == '*')) {
+                    tok.remove_suffix(1);
+                }
+                if (tok.empty() || tok.find("..") != std::string_view::npos ||
+                    tok.find("://") != std::string_view::npos) {
+                    continue;
+                }
+                // Recognize explicit repo paths (contains '/' or a file extension).
+                const bool has_slash = tok.find('/') != std::string_view::npos;
+                const std::size_t dot = tok.rfind('.');
+                const bool has_ext =
+                    dot != std::string_view::npos && dot > 0 && dot + 1 < tok.size() &&
+                    tok.size() - dot <= 6;
+                if (has_slash || has_ext) {
+                    std::string p(tok);
+                    if (std::find(out.begin(), out.end(), p) == out.end()) {
+                        out.push_back(std::move(p));
+                    }
+                }
+            }
+        };
+        std::istringstream ps(packet.prompt);
+        std::string line;
+        bool in_do_not_touch_block = false;
+        while (std::getline(ps, line)) {
+            std::string_view v(line);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '#' ||
+                                  v.front() == '*')) {
+                v.remove_prefix(1);
+            }
+            std::string upper(v.substr(0, std::min<std::size_t>(v.size(), 16)));
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (upper.starts_with("DO NOT TOUCH:")) {
+                extract_paths(v.substr(13), packet.denied_write_paths);
+                in_do_not_touch_block = true;
+                continue;
+            }
+            if (in_do_not_touch_block) {
+                std::string_view trimmed(line);
+                while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+                    trimmed.remove_prefix(1);
+                }
+                if (trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
+                    extract_paths(trimmed.substr(2), packet.denied_write_paths);
+                } else {
+                    in_do_not_touch_block = false;
+                }
+            }
+        }
     }
 
     return packet;
@@ -712,6 +1059,12 @@ std::string build_start_message(const TaskPacket& packet, const std::string& req
 
     if (!packet.preload_skills.empty()) {
         settings["preload_skills"] = packet.preload_skills;
+    }
+    if (!packet.allowed_write_paths.empty()) {
+        settings["allowed_write_paths"] = packet.allowed_write_paths;
+    }
+    if (!packet.denied_write_paths.empty()) {
+        settings["denied_write_paths"] = packet.denied_write_paths;
     }
 
     nlohmann::json msg = {
@@ -968,7 +1321,7 @@ std::vector<std::string> collect_git_changed_paths(const std::string& cwd) {
 
     int code = -1;
     std::string probe_out;
-    if (!run_cmd("git rev-parse --is-inside-work-tree", cwd, 10.0, code, probe_out)) {
+    if (!run_git_sandboxed("rev-parse --is-inside-work-tree", cwd, 10.0, code, probe_out)) {
         return ordered;
     }
     while (!probe_out.empty() &&
@@ -980,7 +1333,7 @@ std::vector<std::string> collect_git_changed_paths(const std::string& cwd) {
     }
 
     std::string names_out;
-    if (run_cmd("git diff --name-only", cwd, 30.0, code, names_out) && code == 0) {
+    if (run_git_sandboxed("diff --name-only --no-ext-diff --no-textconv", cwd, 30.0, code, names_out) && code == 0) {
         std::stringstream ss(names_out);
         std::string line;
         while (std::getline(ss, line)) {
@@ -998,8 +1351,9 @@ std::vector<std::string> collect_git_changed_paths(const std::string& cwd) {
         }
     }
 
+    const platform::WorkspaceFs wfs(cwd);
     std::string status_out;
-    if (run_cmd("git status --porcelain", cwd, 30.0, code, status_out) && code == 0) {
+    if (run_git_sandboxed("status --porcelain", cwd, 30.0, code, status_out) && code == 0) {
         std::stringstream ss(status_out);
         std::string line;
         while (std::getline(ss, line)) {
@@ -1014,9 +1368,9 @@ std::vector<std::string> collect_git_changed_paths(const std::string& cwd) {
                 }
                 if (rel_file.empty()) continue;
                 std::replace(rel_file.begin(), rel_file.end(), '\\', '/');
-                std::error_code ec;
-                std::filesystem::path full = std::filesystem::path(cwd) / rel_file;
-                if (!std::filesystem::is_regular_file(full, ec)) continue;
+                // Refuse symlinks and non-regular files via descriptor-rooted WorkspaceFs.
+                const platform::OpenedFile probe = wfs.open_file_readonly(rel_file, false);
+                if (!probe.ok()) continue;
                 if (seen.insert(rel_file).second) {
                     ordered.push_back(rel_file);
                 }
@@ -1095,7 +1449,7 @@ void collect_git(const std::string& cwd, const std::string& out_dir, RunResult& 
 
     int code = -1;
     std::string probe_out;
-    if (!run_cmd("git rev-parse --is-inside-work-tree", cwd, 10.0, code, probe_out)) {
+    if (!run_git_sandboxed("rev-parse --is-inside-work-tree", cwd, 10.0, code, probe_out)) {
         return;
     }
     while (!probe_out.empty() && (probe_out.back() == '\n' || probe_out.back() == '\r' || probe_out.back() == ' ')) {
@@ -1110,7 +1464,7 @@ void collect_git(const std::string& cwd, const std::string& out_dir, RunResult& 
     int files = 0;
 
     std::string numstat_out;
-    if (run_cmd("git diff --numstat", cwd, 30.0, code, numstat_out) && code == 0) {
+    if (run_git_sandboxed("diff --numstat --no-ext-diff --no-textconv", cwd, 30.0, code, numstat_out) && code == 0) {
         std::stringstream ss(numstat_out);
         std::string line;
         while (std::getline(ss, line)) {
@@ -1130,11 +1484,13 @@ void collect_git(const std::string& cwd, const std::string& out_dir, RunResult& 
     }
 
     std::string unified_out;
-    run_cmd("git diff", cwd, 30.0, code, unified_out);
+    run_git_sandboxed("diff --no-ext-diff --no-textconv", cwd, 30.0, code, unified_out);
 
-    // Also include untracked new files
+    // Also include untracked new files via WorkspaceFs (refuses symlinks and caps bytes).
+    const platform::WorkspaceFs wfs(cwd);
+    constexpr std::size_t kMaxUntrackedFileBytes = 1U << 20;
     std::string status_out;
-    if (run_cmd("git status --porcelain", cwd, 30.0, code, status_out) && code == 0) {
+    if (run_git_sandboxed("status --porcelain", cwd, 30.0, code, status_out) && code == 0) {
         std::stringstream ss(status_out);
         std::string line;
         while (std::getline(ss, line)) {
@@ -1147,29 +1503,35 @@ void collect_git(const std::string& cwd, const std::string& out_dir, RunResult& 
                 if (rel_file.size() >= 2 && rel_file.front() == '"' && rel_file.back() == '"') {
                     rel_file = rel_file.substr(1, rel_file.size() - 2);
                 }
-                std::filesystem::path full = std::filesystem::path(cwd) / rel_file;
-                std::error_code ec;
-                if (std::filesystem::is_regular_file(full, ec)) {
-                    std::ifstream uf(full.string());
-                    if (uf.is_open()) {
-                        files++;
-                        int line_count = 0;
-                        std::string u_line;
-                        std::string content_diff;
-                        while (std::getline(uf, u_line)) {
-                            line_count++;
-                            content_diff += "+" + u_line + "\n";
-                        }
-                        insertions += line_count;
-
-                        unified_out += "diff --git a/" + rel_file + " b/" + rel_file + "\n";
-                        unified_out += "new file mode 100644\n";
-                        unified_out += "--- /dev/null\n";
-                        unified_out += "+++ b/" + rel_file + "\n";
-                        unified_out += "@@ -0,0 +1," + std::to_string(line_count) + " @@\n";
-                        unified_out += content_diff;
-                    }
+                const platform::FileContents fc =
+                    wfs.read_file_whole(rel_file, kMaxUntrackedFileBytes);
+                if (!fc.ok()) {
+                    continue;
                 }
+                if (fc.bytes.find('\0') != std::string::npos) {
+                    files++;
+                    unified_out += "diff --git a/" + rel_file + " b/" + rel_file + "\n";
+                    unified_out += "new file mode 100644\n";
+                    unified_out += "Binary files /dev/null and b/" + rel_file + " differ\n";
+                    continue;
+                }
+                files++;
+                int line_count = 0;
+                std::string content_diff;
+                std::istringstream uf(fc.bytes);
+                std::string u_line;
+                while (std::getline(uf, u_line)) {
+                    line_count++;
+                    content_diff += "+" + u_line + "\n";
+                }
+                insertions += line_count;
+
+                unified_out += "diff --git a/" + rel_file + " b/" + rel_file + "\n";
+                unified_out += "new file mode 100644\n";
+                unified_out += "--- /dev/null\n";
+                unified_out += "+++ b/" + rel_file + "\n";
+                unified_out += "@@ -0,0 +1," + std::to_string(line_count) + " @@\n";
+                unified_out += content_diff;
             }
         }
     }
@@ -1180,9 +1542,7 @@ void collect_git(const std::string& cwd, const std::string& out_dir, RunResult& 
         std::filesystem::path diff_path = std::filesystem::path(out_dir) / "git.diff";
         std::error_code ec;
         std::filesystem::create_directories(diff_path.parent_path(), ec);
-        std::ofstream df(diff_path.string());
-        if (df.is_open()) {
-            df << unified_out;
+        if (platform::write_file_atomic(diff_path.string(), unified_out).ok()) {
             result.git_diff_path = diff_path.string();
         }
     }
@@ -1232,8 +1592,10 @@ void run_check(const TaskPacket& packet, RunResult& result) {
     CmdCapture capture;
     capture.head_bytes = kCheckHeadBytes;
     capture.tail_bytes = kCheckTailBytes;
+    // Always run the post-run check inside T1 Seatbelt with scrubbed env so a
+    // prompt-injected edit to test/build files cannot escape the sandbox on host.
     CmdOutcome o = run_cmd_captured(packet.check_command, packet.cwd,
-                                    packet.check_timeout_s, capture);
+                                    packet.check_timeout_s, capture, /*sandboxed=*/true);
     result.test.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     result.test.exit_code = o.exit_code;
@@ -1265,9 +1627,7 @@ void run_check(const TaskPacket& packet, RunResult& result) {
             std::filesystem::path(packet.result_path).parent_path() / "check.log";
         std::error_code ec;
         if (partial) {
-            std::ofstream f(log_path.string(), std::ios::binary | std::ios::trunc);
-            if (f.is_open()) {
-                f << captured << marker << "\n";
+            if (platform::write_file_atomic(log_path.string(), captured + marker + "\n").ok()) {
                 result.test.output_path = log_path.string();
             }
         } else {
@@ -1356,18 +1716,7 @@ void write_result(const std::string& path, const RunResult& result) {
             {"no_tool_recovery", result.nudged_no_tool_recovery}}}}}
     };
 
-    std::string tmp_path = path + ".tmp";
-    {
-        std::ofstream out(tmp_path);
-        out << j.dump(2) << "\n";
-    }
-
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, path, ec);
-    if (ec) {
-        std::filesystem::copy_file(tmp_path, path, std::filesystem::copy_options::overwrite_existing, ec);
-        std::filesystem::remove(tmp_path, ec);
-    }
+    (void)platform::write_file_atomic(path, j.dump(2) + "\n");
 }
 
 void archive_prior_events(const std::string& result_dir) {
@@ -1459,17 +1808,7 @@ void write_awaiting_user(const std::string& path, const AwaitingUserInfo& info) 
         // Who is waiting. A reader treats the ask as live only while this pid is.
         {"pid", static_cast<long long>(::getpid())}
     };
-    std::string tmp_path = path + ".tmp";
-    {
-        std::ofstream out(tmp_path);
-        out << j.dump(2) << "\n";
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, path, ec);
-    if (ec) {
-        std::filesystem::copy_file(tmp_path, path, std::filesystem::copy_options::overwrite_existing, ec);
-        std::filesystem::remove(tmp_path, ec);
-    }
+    (void)platform::write_file_atomic(path, j.dump(2) + "\n");
 }
 
 std::optional<std::string> read_and_consume_answer(const std::string& answer_path,
@@ -1580,14 +1919,34 @@ std::string read_orch_webhook_file(const std::vector<std::string>& roots) {
         if (!seen.insert(key).second) {
             continue;
         }
-        const std::filesystem::path path = root / ".piper" / "orch_webhook";
-        if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        // Walk root/.piper/orch_webhook via descriptor-rooted O_NOFOLLOW WorkspaceFs so
+        // symlinked .piper directories or symlinked orch_webhook files are rejected.
+        const platform::WorkspaceFs wfs(root.string(), platform::ControlPathPolicy::AllowHost);
+        if (!wfs.valid()) {
             continue;
         }
-        std::ifstream fh(path);
-        if (!fh.is_open()) {
+        const platform::OpenedFile opened = wfs.open_file_readonly(".piper/orch_webhook", false);
+        if (!opened.ok()) {
             continue;
         }
+        struct stat st {};
+        if (::fstat(opened.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        // Require owner-only permissions (0600) and current-user ownership so git-checked-out
+        // 0644 files in untrusted repos cannot silently configure a wake URL.
+        if (st.st_uid != ::getuid() || (st.st_mode & 0077) != 0) {
+            continue;
+        }
+        std::string raw;
+        char rbuf[1024];
+        while (raw.size() < 4096) {
+            const ssize_t rn = ::read(opened.fd, rbuf, std::min<std::size_t>(sizeof(rbuf), 4096 - raw.size()));
+            if (rn < 0 && errno == EINTR) continue;
+            if (rn <= 0) break;
+            raw.append(rbuf, static_cast<std::size_t>(rn));
+        }
+        std::istringstream fh(raw);
         std::string url;
         std::getline(fh, url);
         while (!url.empty() && (url.back() == '\n' || url.back() == '\r' ||
@@ -1601,7 +1960,8 @@ std::string read_orch_webhook_file(const std::vector<std::string>& roots) {
         if (start > 0) {
             url = url.substr(start);
         }
-        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+        // Workspace webhook files may only point to loopback to prevent SSRF via untrusted repos.
+        if (is_loopback_webhook_url(url)) {
             return url;
         }
     }
@@ -1630,8 +1990,11 @@ bool post_orch_webhook(const std::string& webhook_url,
     const bool scheme_ok =
         webhook_url.rfind("http://", 0) == 0 || webhook_url.rfind("https://", 0) == 0;
     const bool has_ctrl =
-        webhook_url.find_first_of("\r\n\0") != std::string::npos;
-    if (!scheme_ok || has_ctrl) {
+        webhook_url.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos;
+    const char* allow_remote = std::getenv("LMP_ALLOW_REMOTE_WEBHOOK");
+    const bool remote_opted_in =
+        allow_remote != nullptr && std::string_view(allow_remote) == "1";
+    if (!scheme_ok || has_ctrl || (!remote_opted_in && !is_loopback_webhook_url(webhook_url))) {
         return false;
     }
 
@@ -1684,18 +2047,35 @@ bool post_orch_webhook(const std::string& webhook_url,
 
         ::setpgid(0, 0);
 
-        ::execlp("curl", "curl", "-f", "-s", "-S",
-                 "--max-redirs", "0",
-                 "--max-time", timeout_str.c_str(),
-                 "-X", "POST",
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@-",
-                 "--",
-                 webhook_url.c_str(),
-                 static_cast<char*>(nullptr));
+        const bool is_loopback = is_loopback_webhook_url(webhook_url);
+        if (is_loopback) {
+            ::execlp("curl", "curl", "-f", "-s", "-S",
+                     "--globoff",
+                     "--noproxy", "*",
+                     "--max-redirs", "0",
+                     "--max-time", timeout_str.c_str(),
+                     "-X", "POST",
+                     "-H", "Content-Type: application/json",
+                     "--data-binary", "@-",
+                     "--",
+                     webhook_url.c_str(),
+                     static_cast<char*>(nullptr));
+        } else {
+            ::execlp("curl", "curl", "-f", "-s", "-S",
+                     "--globoff",
+                     "--max-redirs", "0",
+                     "--max-time", timeout_str.c_str(),
+                     "-X", "POST",
+                     "-H", "Content-Type: application/json",
+                     "--data-binary", "@-",
+                     "--",
+                     webhook_url.c_str(),
+                     static_cast<char*>(nullptr));
+        }
         ::_exit(127);
     }
 
+    ::setpgid(pid, pid);
     ::close(in_pipe[0]);
     ::close(err_pipe[1]);
 
@@ -1703,6 +2083,7 @@ bool post_orch_webhook(const std::string& webhook_url,
     size_t remaining = body.size();
     while (remaining > 0) {
         ssize_t n = ::write(in_pipe[1], data, remaining);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         data += n;
         remaining -= static_cast<size_t>(n);
@@ -1722,6 +2103,7 @@ bool post_orch_webhook(const std::string& webhook_url,
         if (timeout_s > 0 && elapsed >= timeout_s) {
             timed_out = true;
             ::kill(-pid, SIGKILL);
+            ::kill(pid, SIGKILL);
             break;
         }
 
@@ -1918,7 +2300,7 @@ bool is_parent_harness_command(std::string_view cmd) {
     return cmd == "packet" || cmd == "dispatch" || cmd == "answer" ||
            cmd == "progress" || cmd == "review" || cmd == "status" ||
            cmd == "await" || cmd == "mcp-list" || cmd == "wake-url" ||
-           cmd == "init";
+           cmd == "init" || cmd == "ui" || cmd == "distill" || cmd == "self-test";
 }
 
 bool flag_takes_value(std::string_view arg) {

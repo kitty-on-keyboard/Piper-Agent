@@ -10,6 +10,7 @@
 #include <iostream>
 #include <poll.h>
 #include <string>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -33,6 +34,25 @@ std::string private_fallback_dir() {
         return base + "/piper";
     }
     return "/tmp/piper-" + std::to_string(static_cast<unsigned long>(::getuid()));
+}
+
+std::string lock_path_for(const std::string& socket_path) {
+    return socket_path + ".lock";
+}
+
+void unlink_if_stale_locked(const std::string& socket_path, const std::string& pid_path) {
+    const std::string lp = lock_path_for(socket_path);
+    const int lfd = ::open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        return;
+    }
+    if (::flock(lfd, LOCK_EX | LOCK_NB) == 0) {
+        // Hold the lock across unlink so a concurrently starting daemon cannot bind
+        // `socket_path` in the window between lock release and unlink.
+        ::unlink(socket_path.c_str());
+        ::unlink(pid_path.c_str());
+    }
+    ::close(lfd);
 }
 
 } // namespace
@@ -77,11 +97,13 @@ bool is_daemon_alive(const std::string& socket_path) {
     if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         const int err = errno;
         ::close(fd);
-        // Only unlink on ECONNREFUSED (confirmed dead/stale listener); do not destroy
-        // a live daemon's socket on transient EAGAIN/EINTR/EACCES.
+        // Only remove a stale socket if we can acquire the sibling flock (proving no
+        // live daemon currently holds it). Otherwise a backlog-saturated daemon could
+        // have its live socket unlinked out from under it.
         if (err == ECONNREFUSED) {
-            ::unlink(socket_path.c_str());
-            ::unlink(default_pid_path().c_str());
+            const std::string pid_path =
+                (socket_path == default_socket_path()) ? default_pid_path() : (socket_path + ".pid");
+            unlink_if_stale_locked(socket_path, pid_path);
         }
         return false;
     }
@@ -125,7 +147,8 @@ bool is_daemon_alive(const std::string& socket_path) {
 std::optional<int> forward_to_daemon(
     const std::string& socket_path, const std::string& task_path, bool jsonl,
     bool auto_approve_irreversible, bool auto_approve_all,
-    const std::string& on_ask, const std::string& on_ask_default) {
+    const std::string& on_ask, const std::string& on_ask_default,
+    const std::string& orch_webhook) {
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return std::nullopt;
 
@@ -153,6 +176,9 @@ std::optional<int> forward_to_daemon(
         {"on_ask", on_ask},
         {"on_ask_default", on_ask_default}
     };
+    if (!orch_webhook.empty()) {
+        req["orch_webhook"] = orch_webhook;
+    }
     std::string req_str = req.dump() + "\n";
     size_t sent = 0;
     while (sent < req_str.size()) {
@@ -255,10 +281,26 @@ bool DaemonListener::start() {
         ::chmod(parent.c_str(), 0700);
     }
 
+    // Hold an exclusive non-blocking flock for the daemon's lifetime so two daemons
+    // cannot race on bind/unlink and clients never unlink an active listener socket.
+    const std::string lp = lock_path_for(config_.socket_path);
+    lock_fd_ = ::open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lock_fd_ < 0 || ::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        if (lock_fd_ >= 0) {
+            ::close(lock_fd_);
+            lock_fd_ = -1;
+        }
+        return false;
+    }
+
     ::unlink(config_.socket_path.c_str());
 
     listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return false;
+    if (listen_fd_ < 0) {
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+        return false;
+    }
     ::fcntl(listen_fd_, F_SETFD, FD_CLOEXEC);
 
     struct sockaddr_un addr{};
@@ -267,6 +309,8 @@ bool DaemonListener::start() {
     if (config_.socket_path.length() >= sizeof(addr.sun_path)) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        ::close(lock_fd_);
+        lock_fd_ = -1;
         return false;
     }
 
@@ -279,14 +323,18 @@ bool DaemonListener::start() {
     if (bind_rc != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        ::close(lock_fd_);
+        lock_fd_ = -1;
         return false;
     }
     ::chmod(config_.socket_path.c_str(), 0600);
 
-    if (::listen(listen_fd_, 5) != 0) {
+    if (::listen(listen_fd_, 16) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
         ::unlink(config_.socket_path.c_str());
+        ::close(lock_fd_);
+        lock_fd_ = -1;
         return false;
     }
 
@@ -300,7 +348,7 @@ bool DaemonListener::start() {
     return true;
 }
 
-int DaemonListener::accept_client() {
+int DaemonListener::accept_client(const volatile std::sig_atomic_t* stop_flag) {
     if (listen_fd_ < 0) return -1;
 
     const auto deadline = config_.idle_timeout_s > 0
@@ -310,14 +358,17 @@ int DaemonListener::accept_client() {
         : std::chrono::steady_clock::time_point::max();
 
     while (listen_fd_ >= 0) {
-        int timeout_ms = -1;
+        if (stop_flag != nullptr && *stop_flag != 0) {
+            return -1;
+        }
+        int timeout_ms = 250;
         if (config_.idle_timeout_s > 0) {
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now());
             if (rem.count() <= 0) {
                 return -1;
             }
-            timeout_ms = static_cast<int>(rem.count());
+            timeout_ms = static_cast<int>(std::min<long long>(rem.count(), 250));
         }
 
         struct pollfd pfd{};
@@ -328,7 +379,10 @@ int DaemonListener::accept_client() {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (ret == 0 || !(pfd.revents & POLLIN)) {
+        if (ret == 0) {
+            continue;
+        }
+        if (!(pfd.revents & POLLIN)) {
             return -1;
         }
 
@@ -361,6 +415,10 @@ void DaemonListener::stop() {
         ::unlink(config_.socket_path.c_str());
         ::unlink(config_.pid_path.c_str());
         bound_ = false;
+    }
+    if (lock_fd_ >= 0) {
+        ::close(lock_fd_);
+        lock_fd_ = -1;
     }
 }
 

@@ -36,8 +36,9 @@ ModelLoad load_model(Session& session, const std::string& model_dir,
     // checkpoint and weights for another, which generates fluent nonsense rather than
     // failing.
     auto tok = std::make_unique<model::QwenTokenizer>();
+    const model::Family family = model::detect_model_family(model_dir);
     const model::LoadStatus tok_status =
-        tok->load(model_dir + "/tokenizer.json", model::Family::Qwen3);
+        tok->load(model::resolve_tokenizer_json(model_dir), family);
     if (!tok_status.ok) {
         return {false, "tokenizer_refused: " + tok_status.error, ms_since(clock, started)};
     }

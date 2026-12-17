@@ -146,6 +146,8 @@ void note_block(SpecStats& stats, std::size_t draft_len, std::size_t accepted, b
 // it matches a suffix and returns a continuation -- so settle() has nothing to undo.
 class SuffixDraftProposer final : public DraftProposer {
   public:
+    SuffixDraftProposer() : impl_(default_config()) {}
+
     void ingest(std::span<const TokenId> tokens) override {
         impl_.ingest(std::span<const draft::TokenId>(tokens.data(), tokens.size()));
     }
@@ -168,6 +170,12 @@ class SuffixDraftProposer final : public DraftProposer {
     }
 
   private:
+    static draft::Config default_config() noexcept {
+        draft::Config cfg;
+        // Cap suffix trie memory in long sessions (~131k tokens instead of 1M).
+        cfg.max_indexed_tokens = 1u << 17U;
+        return cfg;
+    }
     draft::SuffixProposer impl_;
 };
 
@@ -196,13 +204,15 @@ void SpeculativeDecoder::observe(std::span<const TokenId> tokens) {
 
 std::vector<TokenId> SpeculativeDecoder::propose(
     std::span<const TokenId> context, const std::function<bool(TokenId)>& is_special,
-    const TokenMask* mask, SpecForward& fwd) {
+    const TokenMask* mask, SpecForward& fwd, bool& produced_raw) {
+    produced_raw = false;
     // A grafted drafter proposes from the target's hidden state, so an empty context is
     // not by itself a reason to skip -- only a history drafter needs one.
     if (context.empty() && !fwd.has_mtp()) {
         return {};
     }
     const std::vector<TokenId> raw = proposer_->propose(context, config_.max_draft, fwd);
+    produced_raw = !raw.empty();
 
     std::vector<TokenId> out;
     out.reserve(raw.size());
@@ -352,7 +362,11 @@ std::vector<TokenDist> SpeculativeDecoder::prepare_block_distributions(
     std::vector<TokenDist> dists;
     dists.reserve(drafted.size() + 1);
     if (prefix == 0) {
-        dists.push_back(sampler_.distribution(row_, mask_at(0, mask), recent));
+        // Copy `row_` before passing to distribution(), which modifies logits in place:
+        // if this block is later abandoned, abandon_block() falls back to decode_one()
+        // on `row_` and must see the unmodified logits without double repetition penalty.
+        std::vector<float> row0 = row_;
+        dists.push_back(sampler_.distribution(row0, mask_at(0, mask), recent));
     } else if (prefix - 1 < rows.size()) {
         dists.push_back(sampler_.distribution(rows[prefix - 1], mask_at(0, mask), recent));
     }
@@ -451,13 +465,13 @@ SpecStep SpeculativeDecoder::step(MaskSource* src, const std::vector<TokenId>& r
     // Drafted BEFORE the row is shaped, which the deferred path requires: with a prefix
     // outstanding there is no row yet to shape. Safe to reorder because distribution() is
     // const and consumes no randomness, and a grafted proposer reads only hidden state.
+    bool had_raw_draft = false;
     std::vector<TokenId> drafted =
         (config_.enabled && may_speculate)
             // propose() gets no mask when walking: its check is against ONE mask, which
             // is exactly the assumption that does not hold here. walk_masks() truncates.
-            ? propose(context, is_special, walking ? nullptr : mask, fwd)
+            ? propose(context, is_special, walking ? nullptr : mask, fwd, had_raw_draft)
             : std::vector<TokenId>{};
-    const bool had_raw_draft = !drafted.empty();
 
     if (walking && !drafted.empty()) {
         walk_masks(*src, drafted);
@@ -469,10 +483,17 @@ SpecStep SpeculativeDecoder::step(MaskSource* src, const std::vector<TokenId>& r
     }
 
     // No block to fold the prefix into, so it has to be paid for on its own.
-    // If walk_masks truncated all drafted tokens, trim any speculative proposer state.
+    // If propose() or walk_masks() produced speculative MTP appends that were filtered out,
+    // trim them first; and if decode_one() is about to advance the target without settling
+    // the MTP head (e.g. !may_speculate or empty filtered draft), clear the MTP head so it
+    // cannot hold stale seed/KV positions relative to the target.
     if (drafted.empty()) {
         if (had_raw_draft) {
             proposer_->cancel_draft(fwd);
+        }
+        if (fwd.has_mtp() && (had_raw_draft || proposer_->can_draft_deferred())) {
+            proposer_->reset();
+            fwd.mtp_reset();
         }
         flush(fwd);
         return decode_one(mask, recent, fwd);

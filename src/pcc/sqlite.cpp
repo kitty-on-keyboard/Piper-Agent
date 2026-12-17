@@ -1,5 +1,7 @@
 #include "src/pcc/sqlite.hpp"
 
+#include <cstdio>
+
 namespace lmp::pcc {
 namespace {
 
@@ -52,6 +54,7 @@ Db& Db::operator=(Db&& other) noexcept {
             sqlite3_close(handle_);
         }
         handle_ = std::exchange(other.handle_, nullptr);
+        txn_depth_ = std::exchange(other.txn_depth_, 0);
     }
     return *this;
 }
@@ -122,14 +125,17 @@ void Stmt::bind(int index, std::string_view value) {
     // SQLITE_TRANSIENT: SQLite copies. The alternative saves a copy and costs a
     // dangling pointer the first time a caller binds a temporary, which every caller
     // here does.
-    check(sqlite3_bind_text(stmt_, index, data, static_cast<int>(value.size()),
-                            SQLITE_TRANSIENT),
+    check(sqlite3_bind_text64(stmt_, index, data, static_cast<sqlite3_uint64>(value.size()),
+                              SQLITE_TRANSIENT, SQLITE_UTF8),
           "bind text");
 }
 
 void Stmt::bind_blob(int index, std::span<const unsigned char> value) {
-    check(sqlite3_bind_blob(stmt_, index, value.data(), static_cast<int>(value.size()),
-                            SQLITE_TRANSIENT),
+    static constexpr unsigned char kEmptyBlob = 0;
+    const void* data = value.empty() ? static_cast<const void*>(&kEmptyBlob)
+                                     : static_cast<const void*>(value.data());
+    check(sqlite3_bind_blob64(stmt_, index, data, static_cast<sqlite3_uint64>(value.size()),
+                              SQLITE_TRANSIENT),
           "bind blob");
 }
 
@@ -193,9 +199,11 @@ bool Stmt::column_is_null(int index) const {
 
 // --- Transaction ------------------------------------------------------------
 
-Transaction::Transaction(Db& db) : db_(&db) {
-    name_ = "pcc_txn_" + std::to_string(db_->txn_depth_++);
-    db_->exec("SAVEPOINT " + name_);
+Transaction::Transaction(Db& db) : db_(&db), depth_(db.txn_depth_) {
+    char sql[64];
+    std::snprintf(sql, sizeof(sql), "SAVEPOINT pcc_txn_%d", depth_);
+    db_->exec(sql);
+    ++db_->txn_depth_;
 }
 
 Transaction::~Transaction() {
@@ -205,14 +213,16 @@ Transaction::~Transaction() {
     }
     // A throwing destructor during unwinding terminates, and this destructor runs
     // exactly when something is already going wrong. The rollback is best-effort and
-    // its failure is swallowed on purpose.
+    // its failure is swallowed on purpose. Format into a fixed stack buffer so the
+    // destructor cannot throw std::bad_alloc during unwinding.
     //
     // ROLLBACK TO undoes the work but leaves the savepoint on the stack, so the RELEASE
     // is not optional -- without it a rolled-back inner transaction pins the outer one
     // open and the next writer deadlocks against a transaction nobody can see.
     char* err = nullptr;
-    const std::string sql = "ROLLBACK TO " + name_ + "; RELEASE " + name_;
-    sqlite3_exec(db_->handle(), sql.c_str(), nullptr, nullptr, &err);
+    char sql[96];
+    std::snprintf(sql, sizeof(sql), "ROLLBACK TO pcc_txn_%d; RELEASE pcc_txn_%d", depth_, depth_);
+    sqlite3_exec(db_->handle(), sql, nullptr, nullptr, &err);
     if (err != nullptr) {
         sqlite3_free(err);
     }
@@ -221,7 +231,9 @@ Transaction::~Transaction() {
 void Transaction::commit() {
     // RELEASE on the outermost savepoint is what actually commits; on an inner one it
     // merely merges into the enclosing savepoint, which is the nesting semantic we want.
-    db_->exec("RELEASE " + name_);
+    char sql[64];
+    std::snprintf(sql, sizeof(sql), "RELEASE pcc_txn_%d", depth_);
+    db_->exec(sql);
     done_ = true;
 }
 

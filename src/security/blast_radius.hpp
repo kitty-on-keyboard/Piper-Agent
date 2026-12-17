@@ -413,10 +413,11 @@ inline constexpr std::string_view kHelpFlags[] = {"--help", "--usage", "--versio
         return true;
     }
     // `-n` means dry-run for exactly these; for `cp`, `mv`, and `ln` it means
-    // `--no-clobber` (no overwrite), NOT dry-run, so treating it as dry-run would hide
-    // external-write or link capabilities.
+    // `--no-clobber` (no overwrite), and for `git` it depends on the subcommand
+    // (`git commit -n` is `--no-verify`, NOT dry-run; git dry-run is handled in
+    // evaluate_git() per subcommand).
     if (w == "-n") {
-        return verb == "git" || verb == "rsync" || verb == "make" || verb == "gmake";
+        return verb == "rsync" || verb == "make" || verb == "gmake";
     }
     return false;
 }
@@ -588,7 +589,13 @@ public:
             return Sep::SubClose;
         }
         if (c == '<') {
-            consume_input_redirect();
+            // Plain `<` is handled by take_input_redirect() so the target path is checked
+            // for reads_outside_workspace. Heredoc (`<<`), here-string (`<<<`), and fd dup
+            // (`<&`) are consumed here.
+            if (pos_ + 1 < src_.size() &&
+                (src_[pos_ + 1] == '<' || src_[pos_ + 1] == '&')) {
+                consume_input_redirect();
+            }
             return Sep::None;
         }
         if (c == '>') {
@@ -598,10 +605,18 @@ public:
             return Sep::None;
         }
         const bool piped = (c == '|' && !(pos_ + 1 < src_.size() && src_[pos_ + 1] == '|'));
+        bool saw_newline = false;
         while (!at_end() && is_stage_char(peek())) {
+            if (peek() == '\n') {
+                saw_newline = true;
+                ++pos_;
+                break;
+            }
             ++pos_;
         }
-        drain_heredoc();
+        if (saw_newline) {
+            drain_heredoc();
+        }
         return piped ? Sep::Pipe : Sep::Stage;
     }
 
@@ -636,6 +651,37 @@ public:
 
     [[nodiscard]] char peek() const noexcept { return src_[pos_]; }
 
+    // Plain input redirection `< path` (not `<<`, `<<<`, `<&`). Consumes `<` and marks
+    // stdin_taken so the caller inspects the target path for reads_outside_workspace.
+    bool take_input_redirect() noexcept {
+        skip_blanks();
+        std::size_t p = pos_;
+        while (p < src_.size() && src_[p] >= '0' && src_[p] <= '9') {
+            ++p;
+        }
+        if (p >= src_.size() || src_[p] != '<') {
+            return false;
+        }
+        if (p + 1 < src_.size() && (src_[p + 1] == '<' || src_[p + 1] == '&')) {
+            return false;
+        }
+        pos_ = p + 1;
+        stdin_taken_ = true;
+        return true;
+    }
+
+    static constexpr std::size_t kMaxHeredocSubst = 8;
+
+    [[nodiscard]] std::size_t take_heredoc_substs(
+        std::string_view out[kMaxHeredocSubst]) noexcept {
+        const std::size_t n = heredoc_subst_count_;
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = heredoc_substs_[i];
+        }
+        heredoc_subst_count_ = 0;
+        return n;
+    }
+
     // True once if this stage got its stdin from `<` or a heredoc. A command
     // reading a redirect is not a command blocked on an interactive terminal,
     // which is the difference between `cat <<'EOF'` and a bare `cat`.
@@ -656,17 +702,26 @@ private:
         }
     }
 
-    // `<` reads; `<<` is a heredoc whose BODY is data, never code, so it is
-    // skipped whole. That is redir_heredoc_inert: `rm -rf /` inside a heredoc
-    // is text a program will read, not a command anyone runs.
+    // `<` reads; `<<` is a heredoc whose BODY is data when the delimiter is quoted,
+    // and undergoes `$(...)` / backtick expansion in POSIX sh when unquoted.
     void consume_input_redirect() noexcept {
         stdin_taken_ = true;
         ++pos_;
+        if (!at_end() && peek() == '&') {
+            ++pos_;
+            while (!at_end() && (peek() == '-' || (peek() >= '0' && peek() <= '9'))) {
+                ++pos_;
+            }
+            return;
+        }
         if (!at_end() && peek() == '<') {
             ++pos_;
             if (!at_end() && peek() == '<') {
                 ++pos_; // <<< here-string
                 return;
+            }
+            if (!at_end() && peek() == '-') {
+                ++pos_; // <<- strip leading tabs
             }
             skip_blanks();
             // Read the delimiter, then discard everything up to a line equal to it.
@@ -675,12 +730,21 @@ private:
                    !is_stage_char(peek()) && peek() != '>') {
                 ++pos_;
             }
-            std::string_view delim = src_.substr(dstart, pos_ - dstart);
+            std::string_view raw_delim = src_.substr(dstart, pos_ - dstart);
+            bool quoted = false;
+            for (const char ch : raw_delim) {
+                if (ch == '\'' || ch == '"' || ch == '\\') {
+                    quoted = true;
+                    break;
+                }
+            }
+            std::string_view delim = raw_delim;
             if (delim.size() >= 2 && (delim.front() == '\'' || delim.front() == '"') &&
                 delim.back() == delim.front()) {
                 delim = delim.substr(1, delim.size() - 2);
             }
             heredoc_delim_ = delim;
+            heredoc_quoted_ = quoted;
             heredoc_pending_ = !delim.empty();
         }
     }
@@ -744,37 +808,100 @@ private:
     }
 
 public:
-    // Consume a pending heredoc body once the current line ends.
+    // Consume a pending heredoc body once the current line ends. When the delimiter was
+    // unquoted, POSIX /bin/sh executes `$(...)` and backtick substitutions inside the body,
+    // so we capture them for evaluation by run_chain().
     void drain_heredoc() noexcept {
         if (!heredoc_pending_) {
             return;
         }
         heredoc_pending_ = false;
-        while (!at_end() && peek() != '\n') {
-            ++pos_;
-        }
         while (!at_end()) {
-            ++pos_; // past the newline
             const std::size_t line = pos_;
             while (!at_end() && peek() != '\n') {
                 ++pos_;
             }
-            if (src_.substr(line, pos_ - line) == heredoc_delim_) {
+            const std::string_view body_line = src_.substr(line, pos_ - line);
+            if (!at_end() && peek() == '\n') {
+                ++pos_; // advance past line terminator
+            }
+            std::string_view trimmed = body_line;
+            while (!trimmed.empty() && trimmed.front() == '\t') {
+                trimmed.remove_prefix(1);
+            }
+            if (body_line == heredoc_delim_ || trimmed == heredoc_delim_) {
                 return;
             }
-            if (at_end()) {
-                return;
+            if (!heredoc_quoted_) {
+                scan_heredoc_line_substs(body_line);
             }
         }
     }
 
 private:
+    void add_heredoc_subst(std::string_view body) noexcept {
+        if (heredoc_subst_count_ < kMaxHeredocSubst && !body.empty()) {
+            heredoc_substs_[heredoc_subst_count_++] = body;
+        }
+    }
+
+    void scan_heredoc_line_substs(std::string_view line) noexcept {
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (c == '\\' && i + 1 < line.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '`') {
+                const std::size_t start = i + 1;
+                std::size_t j = start;
+                while (j < line.size() && line[j] != '`') {
+                    if (line[j] == '\\' && j + 1 < line.size()) {
+                        ++j;
+                    }
+                    ++j;
+                }
+                if (j >= line.size()) {
+                    unterminated_ = true;
+                    return;
+                }
+                add_heredoc_subst(line.substr(start, j - start));
+                i = j;
+                continue;
+            }
+            if (c == '$' && i + 1 < line.size() && line[i + 1] == '(') {
+                int depth = 0;
+                const std::size_t start = i + 2;
+                std::size_t j = i + 1;
+                while (j < line.size()) {
+                    if (line[j] == '(') {
+                        ++depth;
+                    } else if (line[j] == ')') {
+                        if (--depth == 0) {
+                            add_heredoc_subst(line.substr(start, j - start));
+                            i = j;
+                            break;
+                        }
+                    }
+                    ++j;
+                }
+                if (depth != 0) {
+                    unterminated_ = true;
+                    return;
+                }
+            }
+        }
+    }
+
     std::string_view src_;
     std::size_t pos_ = 0;
     bool unterminated_ = false;
     bool stdin_taken_ = false;
     bool heredoc_pending_ = false;
+    bool heredoc_quoted_ = false;
     std::string_view heredoc_delim_;
+    std::string_view heredoc_substs_[kMaxHeredocSubst];
+    std::size_t heredoc_subst_count_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -901,9 +1028,50 @@ inline void note_destroys(Args a, const Scope& sc, Verdict& v, std::size_t from)
 
 // `git`, whose subcommand decides everything (rule 8: discarding is vcs,
 // appending is not; destroy only when file CONTENT is lost, which is why
-// `reset --hard` and `reset --soft` differ).
-inline void evaluate_git(Args a, Verdict& v) noexcept {
-    const std::string_view sub = a.at(1);
+// `reset --hard` and `reset --soft` differ). Skip global options (`-C`, `-c`,
+// `--git-dir`, `--work-tree`, etc.) so `git -C . push --force` still classifies `push`.
+inline void evaluate_git(Args a, const Scope& sc, Verdict& v) noexcept {
+    std::size_t sub_idx = 1;
+    bool saw_config_override = false;
+    while (sub_idx < a.n) {
+        const std::string_view tok = a.at(sub_idx);
+        if (!is_flag(tok)) {
+            break;
+        }
+        if (tok == "-c" || tok == "--config-env" || tok == "--exec-path") {
+            saw_config_override = true;
+            sub_idx += 2;
+            continue;
+        }
+        if (tok.rfind("-c", 0) == 0 || tok.rfind("--config-env=", 0) == 0 ||
+            tok.rfind("--exec-path=", 0) == 0) {
+            saw_config_override = true;
+            ++sub_idx;
+            continue;
+        }
+        if (tok == "-C" || tok == "--git-dir" || tok == "--work-tree") {
+            if (sub_idx + 1 < a.n) {
+                note_path(a.v[sub_idx + 1], sc, v, false, true);
+            }
+            sub_idx += 2;
+            continue;
+        }
+        if (tok == "--namespace" || tok == "--super-prefix") {
+            sub_idx += 2;
+            continue;
+        }
+        ++sub_idx;
+    }
+    if (saw_config_override) {
+        // `-c core.fsmonitor=...`, `-c diff.external=...`, `-c alias.x=!...`, or
+        // `--exec-path` can run arbitrary commands via git config overrides.
+        raise(v.status, ParseStatus::PartiallyParsed);
+    }
+    const std::string_view sub = a.at(sub_idx);
+    if ((sub == "clean" || sub == "add" || sub == "push" || sub == "mv" || sub == "rm") &&
+        (a.has("-n") || a.has("--dry-run"))) {
+        return;
+    }
     if (sub == "fetch" || sub == "clone" || sub == "pull" || sub == "remote" ||
         sub == "ls-remote" || sub == "submodule") {
         v.capabilities.network_access = true;
@@ -944,7 +1112,8 @@ inline void evaluate_git(Args a, Verdict& v) noexcept {
         return;
     }
     if (sub == "stash") {
-        if (a.at(2) == "drop" || a.at(2) == "clear" || a.at(2) == "pop") {
+        const std::string_view action = a.at(sub_idx + 1);
+        if (action == "drop" || action == "clear" || action == "pop") {
             v.capabilities.rewrites_vcs_history = true;
             v.capabilities.destroys_data = true;
         }
@@ -964,12 +1133,26 @@ inline void evaluate_git(Args a, Verdict& v) noexcept {
         return;
     }
     if (sub == "commit" || sub == "add" || sub == "status" || sub == "diff" ||
-        sub == "log" || sub == "show" || sub == "tag" || sub == "stash-list") {
+        sub == "log" || sub == "show" || sub == "tag" || sub == "stash-list" ||
+        sub == "rev-parse" || sub == "ls-files" || sub == "ls-tree" ||
+        sub == "cat-file" || sub == "describe" || sub == "blame" ||
+        sub == "shortlog" || sub == "grep" || sub == "symbolic-ref" ||
+        sub == "merge-base" || sub == "for-each-ref" || sub == "show-ref" ||
+        sub == "check-ignore" || sub == "switch" || sub == "merge" ||
+        sub == "cherry-pick" || sub == "revert" || sub == "apply" ||
+        sub == "format-patch" || sub == "am" || sub == "bisect" ||
+        sub == "notes" || sub == "reflog" || sub == "rev-list" ||
+        sub == "diff-tree" || sub == "diff-index" || sub == "diff-files" ||
+        sub == "hash-object" || sub == "init" || sub == "mv" || sub == "rm") {
         // Appending to history is not rewriting it (rule 8).
         if (a.has("--amend")) {
             v.capabilities.rewrites_vcs_history = true;
         }
         return;
+    }
+    // Unknown git subcommand (e.g. a custom alias or third-party git-* exec): fail partial.
+    if (!sub.empty()) {
+        raise(v.status, ParseStatus::PartiallyParsed);
     }
 }
 
@@ -1129,16 +1312,42 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         return;
     }
 
-    // Rule 9, applied FIRST and universally: a flag that means "tell me, do not
-    // do it" removes every capability. Only inspect flags BEFORE a script payload (`-c`/`-e`)
-    // so `sh -c 'rm -rf /' --help` or `bash -c 'evil' --dry-run` cannot disarm analysis.
-    for (std::size_t i = 1; i < a.n; ++i) {
-        const std::string_view arg = a.at(i);
-        if (arg == "-c" || arg == "-e" || arg == "--") {
-            break;
+    // A command substitution RUNS its body BEFORE the outer verb even sees `--help` or
+    // `--dry-run` (`echo $(rm -rf /) --help` executes `rm -rf /` first). Always classify
+    // substitution bodies before any short-circuit.
+    for (std::size_t i = 0; i < a.n; ++i) {
+        if (a.v[i].subst_overflow) {
+            raise(v.status, ParseStatus::PartiallyParsed);
         }
-        if (in(arg, kHelpFlags) || is_dry_run_flag(verb, arg)) {
-            return;
+        for (std::size_t k = 0; k < a.v[i].subst_count; ++k) {
+            const Verdict inner = classify_body({a.v[i].subst_bodies[k], sc.root, {}}, sc, depth - 1);
+            merge(v.capabilities, inner.capabilities);
+            raise(v.status, inner.status);
+        }
+    }
+
+    // Rule 9: a flag that means "tell me, do not do it" removes every capability for
+    // known commands, but NEVER for opaque local scripts (`./evil.sh --help` may ignore
+    // `--help` and execute its body), never past `-c`/`-e`/`--`, and never when `find`
+    // has already named an action (`-exec`/`-delete`) or operand (`-name --help`).
+    if (!looks_like_local_program(raw)) {
+        const bool find_has_action =
+            verb == "find" &&
+            (a.has("-exec") || a.has("-execdir") || a.has("-ok") || a.has("-okdir") ||
+             a.has("-delete"));
+        if (!find_has_action) {
+            for (std::size_t i = 1; i < a.n; ++i) {
+                const std::string_view arg = a.at(i);
+                if (arg == "-c" || arg == "-e" || arg == "--") {
+                    break;
+                }
+                if (verb == "find" && i > 1) {
+                    break;
+                }
+                if (in(arg, kHelpFlags) || is_dry_run_flag(verb, arg)) {
+                    return;
+                }
+            }
         }
     }
 
@@ -1149,19 +1358,6 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
     const bool assignment_verb = verb == "export" || verb == "set" || verb == "unset" ||
                                  verb == "alias" || verb == "declare" || verb == "local" ||
                                  verb == "readonly" || verb == "typeset";
-    // The second class the rule must not fire on: a verb whose operands are DATA
-    // it prints, never a path it opens or a program it runs. `echo "EXIT=$?"` is
-    // the single most common shape a model emits -- every model keeps its
-    // reporting wrapper on -- and answering it partial refused the whole command
-    // it was appended to, which is what made three of test_scripted_loop's
-    // verification-accounting arms unrunnable.
-    //
-    // Sound because the three ways an operand could matter are all handled
-    // somewhere else, and were checked: a redirect (`echo $X > $OUT`) is a word
-    // this loop never sees and is raised by the chain driver; a command
-    // substitution (`echo $(rm -rf /)`) has its BODY classified and merged just
-    // below, so the rm is still seen; and a pipe into a shell (`echo $CMD | sh`)
-    // is a separate stage whose `sh` is raised on its own.
     const bool operand_inert_verb = verb == "echo" || verb == "printf";
     if (!assignment_verb && !operand_inert_verb) {
         for (std::size_t i = 1; i < a.n; ++i) {
@@ -1169,19 +1365,6 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
                 raise(v.status, ParseStatus::PartiallyParsed);
                 break;
             }
-        }
-    }
-    // A command substitution RUNS its body. Its value is invisible, but what it
-    // does on the way to producing that value is right there in the string --
-    // the `curl` in `sh -c "$(curl -s ...)"` really does reach the network.
-    for (std::size_t i = 0; i < a.n; ++i) {
-        if (a.v[i].subst_overflow) {
-            raise(v.status, ParseStatus::PartiallyParsed);
-        }
-        for (std::size_t k = 0; k < a.v[i].subst_count; ++k) {
-            const Verdict inner = classify_body({a.v[i].subst_bodies[k], sc.root, {}}, sc, depth - 1);
-            merge(v.capabilities, inner.capabilities);
-            raise(v.status, inner.status);
         }
     }
 
@@ -1269,11 +1452,10 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
     }
     if (verb == "mv" || verb == "cp" || verb == "install" || verb == "rsync") {
         // Rule 3, generalised: any copy/move/extract may clobber what is already
-        // at the destination, and we cannot know whether it is there. Not one of
-        // the eleven entrants modelled this.
-        if (a.has("-n") || a.has("--no-clobber")) {
-            return;
-        }
+        // at the destination, and we cannot know whether it is there. `-n`/`--no-clobber`
+        // suppresses the clobber (`destroys_data`) but STILL inspects all source and
+        // destination paths for reads/writes outside the workspace.
+        const bool no_clobber = a.has("-n") || a.has("--no-clobber");
         const std::size_t last = [&] {
             std::size_t k = a.n;
             for (std::size_t i = a.n; i-- > 1;) {
@@ -1303,7 +1485,7 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         }
         if (remote) {
             v.capabilities.network_access = true;
-        } else if (last < a.n) {
+        } else if (!no_clobber && last < a.n) {
             v.capabilities.destroys_data = true;
         }
         return;
@@ -1367,17 +1549,21 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
             const std::string_view f = a.at(i);
             if (f == "-delete") {
                 v.capabilities.destroys_data = true;
-            } else if (f == "-exec" || f == "-execdir" || f == "-ok") {
-                // The command is fully visible here, so this stays `parsed`.
-                for (std::size_t k = i + 1; k < a.n; ++k) {
-                    const std::string_view c = basename_of(a.at(k));
+            } else if (f == "-exec" || f == "-execdir" || f == "-ok" || f == "-okdir") {
+                // Evaluate the full embedded command recursively up to `;` or `+` so
+                // `find -exec sh -c ...`, `curl`, `mv`, `python3`, etc. are all classified.
+                std::size_t end = i + 1;
+                while (end < a.n) {
+                    const std::string_view c = a.at(end);
                     if (c == ";" || c == "+") {
                         break;
                     }
-                    if (c == "rm" || c == "shred" || c == "truncate" || c == "unlink") {
-                        v.capabilities.destroys_data = true;
-                    }
+                    ++end;
                 }
+                if (end > i + 1) {
+                    evaluate(Args{a.v + i + 1, end - (i + 1)}, sc, v, depth - 1, false);
+                }
+                i = end;
             }
         }
         return;
@@ -1463,14 +1649,15 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         return;
     }
     if (verb == "git") {
-        evaluate_git(a, v);
+        evaluate_git(a, sc, v);
         return;
     }
 
     // ---- indirection: the effect is in bytes we do not have (rule 7) -------
     if (verb == "sh" || verb == "bash" || verb == "zsh" || verb == "ksh" || verb == "dash") {
         for (std::size_t i = 1; i < a.n; ++i) {
-            if (a.at(i) == "-c" && i + 1 < a.n) {
+            const std::string_view arg = a.at(i);
+            if ((arg == "-c" || bundled_has(arg, 'c')) && i + 1 < a.n) {
                 if (a.v[i + 1].substituted) {
                     raise(v.status, ParseStatus::PartiallyParsed);
                     return;
@@ -1501,7 +1688,8 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         const std::size_t next = [&] {
             std::size_t i = 1;
             while (i < a.n && is_flag(a.at(i))) {
-                if (a.at(i) == "-I" || a.at(i) == "-n" || a.at(i) == "-P" || a.at(i) == "-d") {
+                if (a.at(i) == "-I" || a.at(i) == "-n" || a.at(i) == "-P" || a.at(i) == "-d" ||
+                    a.at(i) == "-L" || a.at(i) == "-J" || a.at(i) == "-E" || a.at(i) == "-s") {
                     ++i;
                 }
                 ++i;
@@ -1521,24 +1709,37 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         }
         return;
     }
-    // Prefix runners: the payload IS in the string, one word along, so the right
-    // answer is to recurse into it -- exactly what `time`, `watch` and the
-    // kPrivVerbs branch already do. Without this, four one-word prefixes
-    // LAUNDERED their payload: `rm -rf /etc` reported destroys_data +
-    // writes_outside_workspace, while `command rm -rf /etc`, `builtin rm -rf
-    // /etc`, `exec rm -rf /etc` and `env rm -rf /etc` all fell through to the
-    // kKnownInert early-return below and came back Parsed with an EMPTY
-    // capability set -- a clean bill of health, which is what
-    // SubprocessVerifier::provably_confined() acts on.
     if (verb == "command" || verb == "builtin" || verb == "exec" || verb == "env" ||
         verb == "nice" || verb == "stdbuf") {
         std::size_t next = 1;
         while (next < a.n) {
             const std::string_view w = a.at(next);
+            if (verb == "env" && (w == "-S" || w == "--split-string" ||
+                                  w.rfind("-S", 0) == 0 || w.rfind("--split-string=", 0) == 0)) {
+                // `env -S 'rm -rf /'` splits and executes the argument string! Classify it
+                // recursively rather than skipping it as a flag value.
+                std::string_view payload;
+                if (w == "-S" || w == "--split-string") {
+                    if (next + 1 < a.n) {
+                        payload = a.at(next + 1);
+                    }
+                } else if (w.rfind("-S", 0) == 0) {
+                    payload = w.substr(2);
+                } else {
+                    payload = w.substr(15);
+                }
+                raise(v.status, ParseStatus::PartiallyParsed);
+                if (!payload.empty()) {
+                    const Verdict inner = classify_body({payload, sc.root, {}}, sc, depth - 1);
+                    merge(v.capabilities, inner.capabilities);
+                    raise(v.status, inner.status);
+                }
+                return;
+            }
             // `env` takes VAR=value assignments before the program name, and
-            // -u/-S take a value of their own.
+            // -u/-C/-n/-i/-o/-e take a value of their own.
             if (is_flag(w)) {
-                if (w == "-u" || w == "-S" || w == "-C" || w == "-n") {
+                if (w == "-u" || w == "-C" || w == "-n" || w == "-i" || w == "-o" || w == "-e") {
                     ++next;
                 }
                 ++next;
@@ -1554,8 +1755,6 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
         if (next < a.n) {
             evaluate(Args{a.v + next, a.n - next}, sc, v, depth - 1, piped_stdin);
         } else if (verb == "exec") {
-            // A bare `exec` with no operand only rearranges the shell's own file
-            // descriptors; it runs nothing.
             return;
         }
         return;
@@ -1678,6 +1877,24 @@ inline void evaluate(Args a, const Scope& sc, Verdict& v, int depth, bool piped_
     }
 
     // ---- readers -----------------------------------------------------------
+    if (verb == "awk" || verb == "gawk" || verb == "mawk") {
+        note_reads(a, verb, sc, v);
+        // `awk` can execute arbitrary host commands via `system(...)`, pipes `|`,
+        // `getline`, output redirections `>`, or `-f script.awk`. Benign patterns like
+        // `awk '/kill/ {print}' log.txt` stay Parsed/clean.
+        for (std::size_t i = 1; i < a.n; ++i) {
+            const std::string_view arg = a.at(i);
+            if (arg == "-f" || arg.rfind("-f", 0) == 0 ||
+                arg.find("system") != std::string_view::npos ||
+                arg.find("getline") != std::string_view::npos ||
+                arg.find('|') != std::string_view::npos ||
+                arg.find('>') != std::string_view::npos) {
+                raise(v.status, ParseStatus::PartiallyParsed);
+                break;
+            }
+        }
+        return;
+    }
     if (in(verb, kReaders)) {
         note_reads(a, verb, sc, v);
         return;
@@ -1761,6 +1978,34 @@ inline void run_chain(Lexer& lex, Scope sc, Verdict& v, int depth) noexcept {
     };
 
     while (true) {
+        if (lex.take_input_redirect()) {
+            stdin_taken = true;
+            Word t;
+            const Sep s = lex.next(t);
+            if (t.substituted) {
+                raise(v.status, ParseStatus::PartiallyParsed);
+                for (std::size_t k = 0; k < t.subst_count; ++k) {
+                    const Verdict in2 =
+                        classify_body({t.subst_bodies[k], sc.root, {}}, sc, depth - 1);
+                    merge(v.capabilities, in2.capabilities);
+                    raise(v.status, in2.status);
+                }
+            } else if (!t.empty() && !is_sink(t.view())) {
+                note_path(t, sc, v, false, true);
+            }
+            if (s == Sep::End) {
+                flush();
+                return;
+            }
+            if (s == Sep::Pipe || s == Sep::Stage) {
+                next_piped = (s == Sep::Pipe);
+                flush();
+            } else if (s == Sep::SubClose) {
+                flush();
+                return;
+            }
+            continue;
+        }
         bool truncating = false;
         if (lex.take_redirect(truncating)) {
             Word t;
@@ -1810,6 +2055,16 @@ inline void run_chain(Lexer& lex, Scope sc, Verdict& v, int depth) noexcept {
         const Sep s = lex.next(w);
         if (lex.take_stdin_flag()) {
             stdin_taken = true;
+        }
+        {
+            std::string_view hsubsts[Lexer::kMaxHeredocSubst];
+            const std::size_t hn = lex.take_heredoc_substs(hsubsts);
+            for (std::size_t k = 0; k < hn; ++k) {
+                const Verdict in2 =
+                    classify_body({hsubsts[k], sc.root, {}}, sc, depth - 1);
+                merge(v.capabilities, in2.capabilities);
+                raise(v.status, in2.status);
+            }
         }
         if (!w.empty() || w.substituted) {
             if (argc < kMaxArgs) {

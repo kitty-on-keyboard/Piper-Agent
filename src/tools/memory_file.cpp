@@ -21,14 +21,19 @@ bool would_overwrite_existing(const std::string& root, const std::string& rel) {
         return false;
     }
     // Read-based rather than stat-based, so it uses the same door every other path check
-    // uses. A file too large to read is certainly not empty, so it counts as content.
+    // uses. A file too large to read is certainly not empty; a symlink/directory/denied
+    // target inside the workspace cannot be proven absent, so fail closed.
     const fsx::FileContents f = workspace.read_file_whole(rel, 1);
-    return f.status == fsx::FsStatus::TooLarge || (f.ok() && !f.bytes.empty());
+    return f.status == fsx::FsStatus::TooLarge || f.status == fsx::FsStatus::Symlink ||
+           f.status == fsx::FsStatus::IsDirectory ||
+           f.status == fsx::FsStatus::PermissionDenied || (f.ok() && !f.bytes.empty());
 }
 
 bool Registry::would_overwrite_existing(const std::string& rel) const {
     const fsx::FileContents f = workspace_fs_.read_file_whole(rel, 1);
-    return f.status == fsx::FsStatus::TooLarge || (f.ok() && !f.bytes.empty());
+    return f.status == fsx::FsStatus::TooLarge || f.status == fsx::FsStatus::Symlink ||
+           f.status == fsx::FsStatus::IsDirectory ||
+           f.status == fsx::FsStatus::PermissionDenied || (f.ok() && !f.bytes.empty());
 }
 
 // The bytes on disk are already the bytes asked for.
@@ -48,11 +53,17 @@ static bool already_holds(const fsx::WorkspaceFs& workspace, std::string_view pa
     return f.ok() && f.bytes.size() == content.size() && f.bytes == content;
 }
 
-void Registry::note_read_version(const std::string& abs_path, std::string_view bytes) {
+void Registry::note_read_version(const std::string& abs_path, std::string_view bytes,
+                                 bool whole_file) {
     // Hash outside the lock; serialize map updates across parallel read workers.
     std::string hex = platform::content_sha256_hex(bytes);
     std::lock_guard<std::mutex> lock(*read_versions_mu_);
-    read_versions_[abs_path] = std::move(hex);
+    auto it = read_versions_.find(abs_path);
+    // Preserve an earlier whole_file read for the same exact content version.
+    const bool keep_whole =
+        whole_file || (it != read_versions_.end() && it->second.sha256 == hex &&
+                       it->second.whole_file);
+    read_versions_[abs_path] = ReadStamp{std::move(hex), keep_whole};
 }
 
 void Registry::forget_read_version(const std::string& abs_path) {
@@ -131,20 +142,135 @@ std::string normalize_content_version(std::string_view supplied) {
 }
 
 std::string Registry::resolve_expected_version(
-    const std::string& abs_path, const std::vector<ToolParamValue>& params) const {
+    const std::string& abs_path, const std::vector<ToolParamValue>& params,
+    bool require_whole_file) const {
     if (const std::string* supplied = get(params, "expected_version");
         supplied != nullptr && !supplied->empty()) {
         return normalize_content_version(*supplied);
     }
     std::lock_guard<std::mutex> lock(*read_versions_mu_);
     const auto it = read_versions_.find(abs_path);
-    return it == read_versions_.end() ? std::string() : it->second;
+    if (it == read_versions_.end()) {
+        return {};
+    }
+    if (require_whole_file && !it->second.whole_file) {
+        return {};
+    }
+    return it->second.sha256;
+}
+
+namespace {
+
+std::string normalize_scope_rel(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '`')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '`')) {
+        raw.remove_suffix(1);
+    }
+    while (raw.starts_with("./")) {
+        raw.remove_prefix(2);
+    }
+    while (raw.starts_with("/")) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && raw.back() == '/') {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) {
+        return {};
+    }
+    std::string norm = fsx::lexically_normal(raw);
+    if (norm == ".") {
+        return {};
+    }
+    return norm;
+}
+
+char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    }
+    return true;
+}
+
+bool scope_matches(std::string_view rel, std::string_view pattern) {
+    if (pattern.empty()) {
+        return false;
+    }
+    // Case-insensitive match for macOS case-insensitive APFS (SRC/AUTH.CPP == src/auth.cpp).
+    if (ascii_ieq(rel, pattern)) {
+        return true;
+    }
+    return rel.size() > pattern.size() &&
+           ascii_ieq(rel.substr(0, pattern.size()), pattern) && rel[pattern.size()] == '/';
+}
+
+} // namespace
+
+void Registry::set_write_scope(std::vector<std::string> allowed_paths,
+                               std::vector<std::string> denied_paths) {
+    allowed_write_paths_.clear();
+    denied_write_paths_.clear();
+    for (const std::string& p : allowed_paths) {
+        std::string n = normalize_scope_rel(p);
+        if (!n.empty()) {
+            allowed_write_paths_.push_back(std::move(n));
+        }
+    }
+    for (const std::string& p : denied_paths) {
+        std::string n = normalize_scope_rel(p);
+        if (!n.empty()) {
+            denied_write_paths_.push_back(std::move(n));
+        }
+    }
+}
+
+std::string Registry::write_scope_error(std::string_view rel_path) const {
+    const std::string rel = normalize_scope_rel(rel_path);
+    for (const std::string& denied : denied_write_paths_) {
+        if (scope_matches(rel, denied)) {
+            return "write refused: '" + rel + "' is protected by task scope (DO NOT TOUCH: " +
+                   denied + ")";
+        }
+    }
+    if (!allowed_write_paths_.empty()) {
+        bool ok = false;
+        for (const std::string& allowed : allowed_write_paths_) {
+            if (scope_matches(rel, allowed)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            return "write refused: '" + rel + "' is outside this task's allowed write scope";
+        }
+    }
+    return {};
 }
 
 CommitOutcome Registry::commit_write(const fsx::ContainedPath& path,
                                      std::string_view content,
                                      const platform::WritePrecondition& pre) {
     CommitOutcome out;
+    // Enforce WorkspaceFs protected control paths BEFORE edit_sink_ so IDE/VS Code mode
+    // cannot bypass .git/.piper/.mcp.json/.agents/.cursor/.claude write protection.
+    if (workspace_fs_.is_protected_write_path(path.relative)) {
+        out.write.status = platform::FsStatus::PermissionDenied;
+        out.write.error =
+            path.relative + ": refusing to write protected workspace control path";
+        return out;
+    }
+    if (const std::string scope_err = write_scope_error(path.relative); !scope_err.empty()) {
+        out.write.status = platform::FsStatus::OutsideRoot;
+        out.write.error = scope_err;
+        return out;
+    }
     // BEFORE the sink and before the directory is made, because neither is worth doing for
     // a write that is not going to happen -- and routing an empty edit through the editor
     // would put an undo step in the operator's history for a change that does not exist.
@@ -283,6 +409,9 @@ ToolResult Registry::remember_fact(const std::string& raw, const std::string& ra
     const fsx::ContainedPath path = workspace_fs_.contained_path(kMemoryFileName);
     if (!path.ok()) {
         return ToolResult::refused(path.error);
+    }
+    if (const std::string scope_err = write_scope_error(path.relative); !scope_err.empty()) {
+        return ToolResult::refused(scope_err);
     }
     // KEYED NOTES CARRY THEIR KEY IN THE LINE, and that marker is the whole mechanism.
     //

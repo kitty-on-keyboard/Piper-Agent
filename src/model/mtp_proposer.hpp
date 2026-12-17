@@ -87,6 +87,10 @@ class MtpProposer final : public DraftProposer {
     // Positions this round appended to the MTP head's cache. Only these may be trimmed:
     // anything settled in an earlier round is already agreed with the target.
     std::size_t round_appended_ = 0;
+    // True when the current round opened from a carried seed (so round_appended_ slots
+    // correspond to drafted_[0..round_appended_-1]); false on a cold round (where slot 0
+    // is context.back() and slots 1..round_appended_-1 are drafted_[0..round_appended_-2]).
+    bool seeded_this_round_ = false;
 
     bool has_seed_ = false;
     TokenId seed_token_ = 0;

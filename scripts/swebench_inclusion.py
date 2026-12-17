@@ -159,14 +159,73 @@ def install_instance(workspace, env_dir, timeout=1800, spec=None):
         base.replace(" -e ", " "),
         "python -m pip install -e .",
     ]
+    def _scrub_env(base_env, tmp_dir):
+        out = {}
+        for k, v in base_env.items():
+            if k in ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "VIRTUAL_ENV") or k.startswith("LC_"):
+                out[k] = v
+        out["TMPDIR"] = tmp_dir
+        out["TMP"] = tmp_dir
+        out["TEMP"] = tmp_dir
+        out.pop("PYTHONHOME", None)
+        return out
+
+    def _run_sandboxed_sh(cmd_str, cmd_timeout):
+        tmp_dir = tempfile.mkdtemp(prefix="swebench-install-tmp-")
+        try:
+            scrubbed = _scrub_env(env, tmp_dir)
+            if sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec"):
+                ws = os.path.realpath(workspace)
+                ed = os.path.realpath(env_dir)
+                td = os.path.realpath(tmp_dir)
+                home = os.path.realpath(os.path.expanduser("~"))
+                esc = lambda p: p.replace("\\", "\\\\").replace('"', '\\"')
+                lines = [
+                    "(version 1)",
+                    "(allow default)",
+                    f'(deny file-read* (subpath "{esc(home)}"))',
+                ]
+                for p in (ws, ed, td, os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)):
+                    if p == home or p == "/" or home.startswith(p + os.sep):
+                        continue
+                    cur = os.path.dirname(p)
+                    ancs = []
+                    while cur and cur != "/":
+                        ancs.append(cur)
+                        nxt = os.path.dirname(cur)
+                        if nxt == cur:
+                            break
+                        cur = nxt
+                    for anc in reversed(ancs):
+                        lines.append(f'(allow file-read-metadata (literal "{esc(anc)}"))')
+                    lines.append(f'(allow file-read* (subpath "{esc(p)}"))')
+                lines.extend([
+                    "(deny file-write*)",
+                    f'(allow file-write* (subpath "{esc(ws)}"))',
+                    f'(allow file-write* (subpath "{esc(ed)}"))',
+                    f'(allow file-write* (subpath "{esc(td)}"))',
+                    '(allow file-write-data (literal "/dev/null"))',
+                    '(allow file-write-data (literal "/dev/stdout"))',
+                    '(allow file-write-data (literal "/dev/stderr"))',
+                ])
+                prof = "\n".join(lines) + "\n"
+                return subprocess.run(
+                    ["/usr/bin/sandbox-exec", "-p", prof, "/bin/sh", "-c", cmd_str],
+                    cwd=workspace, env=scrubbed, capture_output=True, text=True, timeout=cmd_timeout,
+                )
+            return subprocess.run(
+                ["/bin/sh", "-c", cmd_str], cwd=workspace, env=scrubbed,
+                capture_output=True, text=True, timeout=cmd_timeout,
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     if (spec or {}).get("pre_install"):
         for step in spec["pre_install"]:
             step = re.sub(r"\bsed -i (?!')", "sed -i '' ", step)
-            subprocess.run(step, cwd=workspace, shell=True, env=env,
-                           capture_output=True, text=True, timeout=600)
+            _run_sandboxed_sh(step, 600)
     for command in attempts:
-        res = subprocess.run(command, cwd=workspace, shell=True, env=env,
-                             capture_output=True, text=True, timeout=timeout)
+        res = _run_sandboxed_sh(command, timeout)
         if res.returncode == 0:
             return True, command, ""
     return False, attempts[-1], (res.stderr or res.stdout)[-800:]
@@ -332,23 +391,65 @@ def check_instance(row, env_dir, args, checkout):
         with open(script_path, "w") as fh:
             fh.write(script)
 
-        env = os.environ.copy()
+        tmp_dir = tempfile.mkdtemp(prefix="swebench-check-tmp-")
+        env = {}
+        for k, v in os.environ.items():
+            if k in ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM") or k.startswith("LC_"):
+                env[k] = v
         env["VIRTUAL_ENV"] = env_dir
-        env["PATH"] = os.path.join(env_dir, "bin") + os.pathsep + env["PATH"]
-        env.pop("PYTHONHOME", None)
+        env["PATH"] = os.path.join(env_dir, "bin") + os.pathsep + env.get("PATH", "/usr/bin:/bin")
+        env["TMPDIR"] = tmp_dir
+        env["TMP"] = tmp_dir
+        env["TEMP"] = tmp_dir
         try:
-            # ONE STREAM, as the container does. The script runs under `set -x`, so the
-            # `>>>>> Start Test Output` markers are emitted by the xtrace on STDERR while
-            # the test runners write to whichever stream they please -- django uses
-            # stderr, pytest uses stdout. Capturing them separately loses the interleaving
-            # and the markers land in a different string from the output they delimit,
-            # which reads as "the tests never ran" on a run that ran 120 of them.
-            res = subprocess.run(["/bin/bash", script_path], cwd=workspace, env=env,
+            # ONE STREAM, as the container does. Run inside a network-denied,
+            # workspace+venv+tmp-confined Seatbelt profile on macOS so untrusted repo
+            # tests cannot read $HOME secrets, write outside scratch, or exfiltrate.
+            cmd = ["/bin/bash", script_path]
+            if sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec"):
+                ws_real = os.path.realpath(workspace)
+                ed_real = os.path.realpath(env_dir)
+                td_real = os.path.realpath(tmp_dir)
+                home = os.path.realpath(os.path.expanduser("~"))
+                esc = lambda p: p.replace("\\", "\\\\").replace('"', '\\"')
+                lines = [
+                    "(version 1)",
+                    "(allow default)",
+                    "(deny network*)",
+                    f'(deny file-read* (subpath "{esc(home)}"))',
+                ]
+                for p in (ws_real, ed_real, td_real, os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)):
+                    if p == home or p == "/" or home.startswith(p + os.sep):
+                        continue
+                    cur = os.path.dirname(p)
+                    ancs = []
+                    while cur and cur != "/":
+                        ancs.append(cur)
+                        nxt = os.path.dirname(cur)
+                        if nxt == cur:
+                            break
+                        cur = nxt
+                    for anc in reversed(ancs):
+                        lines.append(f'(allow file-read-metadata (literal "{esc(anc)}"))')
+                    lines.append(f'(allow file-read* (subpath "{esc(p)}"))')
+                lines.extend([
+                    "(deny file-write*)",
+                    f'(allow file-write* (subpath "{esc(ws_real)}"))',
+                    f'(allow file-write* (subpath "{esc(ed_real)}"))',
+                    f'(allow file-write* (subpath "{esc(td_real)}"))',
+                    '(allow file-write-data (literal "/dev/null"))',
+                    '(allow file-write-data (literal "/dev/stdout"))',
+                    '(allow file-write-data (literal "/dev/stderr"))',
+                ])
+                cmd = ["/usr/bin/sandbox-exec", "-p", "\n".join(lines) + "\n", *cmd]
+            res = subprocess.run(cmd, cwd=workspace, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, timeout=args.test_timeout)
         except subprocess.TimeoutExpired:
             verdict.update(included=False, reason="test_timeout")
             return verdict
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
         body = extract_test_output(res.stdout)
         if body is None:

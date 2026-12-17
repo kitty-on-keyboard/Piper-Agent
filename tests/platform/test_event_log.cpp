@@ -294,3 +294,34 @@ TEST(no_home_falls_back_rather_than_refusing_to_start) {
     CHECK_EQ(default_event_log_path(nullptr, nullptr), std::string("lmp_events.jsonl"));
     CHECK_EQ(default_event_log_path(nullptr, ""), std::string("lmp_events.jsonl"));
 }
+
+TEST(base64_decode_rejects_excessive_or_interior_padding) {
+    std::string out;
+    CHECK(!base64_decode("====", out));
+    CHECK(!base64_decode("A===", out));
+    CHECK(!base64_decode("AA==AAAA", out));
+    CHECK(base64_decode("YQ==", out));
+    CHECK_EQ(out, std::string("a"));
+}
+
+TEST(redact_secrets_scrubs_credentials_and_preserves_normal_text) {
+    const std::string raw =
+        "ok line\n"
+        "key=sk-ant-api03-1234567890abcdefghijklmnop\n"
+        "gh=ghp_1234567890abcdefghij1234567890\n"
+        "aws=AKIAIOSFODNN7EXAMPLE\n"
+        "auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload\n"
+        "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSi\n-----END PRIVATE KEY-----\n";
+    const std::string safe = redact_secrets(raw);
+    CHECK(safe.find("ok line") != std::string::npos);
+    CHECK(safe.find("sk-ant-api03") == std::string::npos);
+    CHECK(safe.find("ghp_123456") == std::string::npos);
+    CHECK(safe.find("AKIAIOSFODNN7EXAMPLE") == std::string::npos);
+    CHECK(safe.find("eyJhbGciOi") == std::string::npos);
+    CHECK(safe.find("MIIEvAIBADAN") == std::string::npos);
+    CHECK(safe.find("[REDACTED:API_KEY]") != std::string::npos);
+    CHECK(safe.find("[REDACTED:GITHUB_TOKEN]") != std::string::npos);
+    CHECK(safe.find("[REDACTED:AWS_KEY]") != std::string::npos);
+    CHECK(safe.find("Bearer [REDACTED]") != std::string::npos);
+    CHECK(safe.find("[REDACTED:PRIVATE_KEY]") != std::string::npos);
+}

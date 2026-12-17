@@ -674,6 +674,15 @@ class Agent {
     // finishing; the counter exists to say so before the turn budget does.
     std::size_t consecutive_micro_edit_turns_ = 0;
     std::size_t executed_tool_calls_in_run_ = 0;
+    struct CachedImageTokens {
+        std::int64_t size = 0;
+        std::int64_t mtime_sec = 0;
+        std::int64_t mtime_nsec = 0;
+        int max_image_tokens = 0;
+        int tokens = 0;
+        bool valid = false;
+    };
+    mutable std::map<std::string, CachedImageTokens> image_token_cache_;
     // The turn index the sampler seed advances on, and the only input other than
     // config_.seed to it. Counts ATTEMPTS rather than completed turns -- a turn refused
     // before it reached the backend leaves a gap in the sequence, which is harmless, and

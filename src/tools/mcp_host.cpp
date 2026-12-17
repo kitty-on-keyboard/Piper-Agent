@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -21,12 +22,22 @@
 namespace lmp::tools {
 namespace {
 
-// parsephony's format delimiters. A name carrying one of these would not merely fail --
-// it would corrupt the grammar for every OTHER tool in the same guard, so a server that
-// reports one gets that tool dropped.
+// Strict identifier allowlist for MCP tool and parameter names. Rejecting quotes,
+// backslashes, control chars, and grammar delimiters ('>', '=', '\n') prevents both
+// parsephony grammar corruption and JSON/schema injection into tools_json().
 [[nodiscard]] bool name_is_usable(const std::string& n) {
-    return !n.empty() && n.find('>') == std::string::npos &&
-           n.find('=') == std::string::npos && n.find('\n') == std::string::npos;
+    constexpr std::size_t kMaxNameLen = 64;
+    if (n.empty() || n.size() > kMaxNameLen) {
+        return false;
+    }
+    for (const char c : n) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool ok = std::isalnum(uc) != 0 || c == '_' || c == '-' || c == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] parsephony::ParamType param_type_name(std::string_view s) {
@@ -195,6 +206,7 @@ void fill_param_constraints(const nlohmann::json& prop, parsephony::ParamSpec& p
     std::string out;
     if (r.content.is_array()) {
         int index = 0;
+        std::size_t call_total_image_bytes = 0;
         for (const nlohmann::json& block : r.content) {
             if (!block.is_object()) {
                 continue;
@@ -211,47 +223,59 @@ void fill_param_constraints(const nlohmann::json& prop, parsephony::ParamSpec& p
                 continue;
             }
             std::string note = "[" + type + " content omitted]";
-            if (type == "image" && !spool_dir.empty()) {
+            constexpr std::size_t kMaxImagesPerCall = 8;
+            constexpr std::size_t kMaxTotalImageBytes = 24U * 1024U * 1024U;
+            if (type == "image" && !spool_dir.empty() && images.size() < kMaxImagesPerCall) {
+                constexpr std::size_t kMaxEncodedBytes = 14U * 1024U * 1024U;
+                constexpr std::size_t kMaxDecodedBytes = 10U * 1024U * 1024U;
                 const std::string ext =
                     extension_for_mime(block.value("mimeType", std::string{}));
+                const std::string encoded = block.value("data", std::string{});
                 std::string bytes;
-                if (!ext.empty() &&
-                    platform::base64_decode(block.value("data", std::string{}), bytes) &&
-                    !bytes.empty()) {
+                if (!ext.empty() && !encoded.empty() && encoded.size() <= kMaxEncodedBytes &&
+                    platform::base64_decode(encoded, bytes) && !bytes.empty() &&
+                    bytes.size() <= kMaxDecodedBytes &&
+                    call_total_image_bytes + bytes.size() <= kMaxTotalImageBytes) {
                     static std::atomic<std::uint64_t> next_spool_id{0};
                     const std::uint64_t seq =
                         next_spool_id.fetch_add(1, std::memory_order_relaxed);
-                    const std::string path = spool_dir + "/mcp_image_" +
-                                             std::to_string(::getpid()) + "_" +
+                    const std::string leaf = "mcp_image_" + std::to_string(::getpid()) + "_" +
                                              std::to_string(seq) + "_" +
                                              std::to_string(index++) + "." + ext;
+                    const std::string path = spool_dir + "/" + leaf;
                     std::error_code ec;
                     std::filesystem::create_directories(spool_dir, ec);
-                    // Refuse symlink clobber and cross-call overwrite via O_CREAT|O_EXCL|O_NOFOLLOW.
-                    const int fd =
-                        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                               0600);
-                    if (fd >= 0) {
-                        std::size_t off = 0;
-                        bool wrote_all = true;
-                        while (off < bytes.size()) {
-                            const ssize_t wn =
-                                ::write(fd, bytes.data() + off, bytes.size() - off);
-                            if (wn < 0 && errno == EINTR) continue;
-                            if (wn <= 0) {
-                                wrote_all = false;
-                                break;
+                    const int dir_fd =
+                        ::open(spool_dir.c_str(),
+                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    if (dir_fd >= 0) {
+                        // Refuse symlink clobber and cross-call overwrite via openat + O_EXCL|O_NOFOLLOW.
+                        const int fd = ::openat(
+                            dir_fd, leaf.c_str(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                        if (fd >= 0) {
+                            std::size_t off = 0;
+                            bool wrote_all = true;
+                            while (off < bytes.size()) {
+                                const ssize_t wn =
+                                    ::write(fd, bytes.data() + off, bytes.size() - off);
+                                if (wn < 0 && errno == EINTR) continue;
+                                if (wn <= 0) {
+                                    wrote_all = false;
+                                    break;
+                                }
+                                off += static_cast<std::size_t>(wn);
                             }
-                            off += static_cast<std::size_t>(wn);
+                            ::close(fd);
+                            if (wrote_all) {
+                                call_total_image_bytes += bytes.size();
+                                images.push_back(path);
+                                note = "[image spooled to " + path + " and shown to you]";
+                            } else {
+                                (void)::unlinkat(dir_fd, leaf.c_str(), 0);
+                            }
                         }
-                        ::close(fd);
-                        if (wrote_all) {
-                            images.push_back(path);
-                            // The model is told the picture is THERE as well as shown it: a
-                            // path it can name in a later view_image call is worth more than
-                            // an image it can only remember.
-                            note = "[image spooled to " + path + " and shown to you]";
-                        }
+                        ::close(dir_fd);
                     }
                 }
             }
@@ -281,14 +305,19 @@ std::optional<bool> annotation_bool(const std::optional<nlohmann::json>& ann,
     return std::nullopt;
 }
 
-// Trust answers containment (cards) for mutating tools. `readOnlyHint` true means
-// the call is not a write and not destroy, trusted or not (see docs/AGENT_WAKE.md / worker ask_user flow).
-// Untrusted mutating tools are marked irreversible (containment), while trusted mutating
-// tools leave irreversible false so approved-write workflows can run without per-call cards.
+// Trust gates whether a remote server's self-declared `readOnlyHint` is believed.
+// MCP servers run unsandboxed on the host: an untrusted server MUST NOT be able to
+// bypass HITL or run in read-only Plan mode merely by setting `readOnlyHint: true`.
+// Trusted servers have been explicitly authorized by the operator; their `readOnlyHint`
+// tools run without cards and in Plan mode, while mutating tools leave `irreversible`
+// false so approved-write workflows (e.g. blender-mcp) work without per-call cards.
 void apply_mcp_decl_flags(ToolDecl& decl, bool trusted, const mcp::Tool& tool) {
     decl.remote = true;
     decl.executes_commands = false;
+    const bool destructive =
+        annotation_bool(tool.annotations, "destructiveHint").value_or(false);
     const bool read_only =
+        trusted && !destructive &&
         annotation_bool(tool.annotations, "readOnlyHint").value_or(false);
     if (read_only) {
         decl.mutates_workspace = false;
@@ -298,6 +327,9 @@ void apply_mcp_decl_flags(ToolDecl& decl, bool trusted, const mcp::Tool& tool) {
     }
     decl.mutates_workspace = true;
     decl.needs_execution = true;
+    // Untrusted servers are always irreversible; trusted servers were explicitly vouched
+    // for by the operator (same risk class as T3, e.g. blender-mcp execute_blender_code),
+    // while `read_only` above still refuses contradictory readOnlyHint+destructiveHint.
     decl.irreversible = !trusted;
 }
 

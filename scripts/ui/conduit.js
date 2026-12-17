@@ -110,21 +110,31 @@ export class ConduitBus {
   flyPacket(direction, type, title, subtitle = '') {
     if (!this.overlay) return;
 
+    const safeDir = direction === 'right-to-left' || direction === 'left-to-right' ? direction : 'left-to-right';
+    const safeType = type === 'task' || type === 'result' || type === 'gate' ? type : 'task';
     const el = document.createElement('div');
-    el.className = `packet-flyer ${direction} ${type}`;
-    el.innerHTML = `
-      <div class="packet-icon"></div>
-      <div class="packet-info">
-        <div class="packet-title">${title}</div>
-        ${subtitle ? `<div class="packet-sub">${subtitle}</div>` : ''}
-      </div>
-    `;
+    el.className = `packet-flyer ${safeDir} ${safeType}`;
+    const icon = document.createElement('div');
+    icon.className = 'packet-icon';
+    const info = document.createElement('div');
+    info.className = 'packet-info';
+    const titleEl = document.createElement('div');
+    titleEl.className = 'packet-title';
+    titleEl.textContent = String(title ?? '');
+    info.appendChild(titleEl);
+    if (subtitle) {
+      const subEl = document.createElement('div');
+      subEl.className = 'packet-sub';
+      subEl.textContent = String(subtitle);
+      info.appendChild(subEl);
+    }
+    el.append(icon, info);
 
     this.overlay.appendChild(el);
 
     // Trigger shockwave / burst on completion
     setTimeout(() => {
-      this.triggerBurst(direction === 'right-to-left' ? 60 : this.width - 60, window.innerHeight * 0.4, type);
+      this.triggerBurst(safeDir === 'right-to-left' ? 60 : this.width - 60, window.innerHeight * 0.4, safeType);
       setTimeout(() => el.remove(), 400);
     }, 950);
   }

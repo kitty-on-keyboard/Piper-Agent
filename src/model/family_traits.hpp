@@ -15,43 +15,62 @@
 
 namespace lmp::model {
 
-// How hard the model is asked to think. THREE LEVELS, not four: the reference template
-// validates against exactly ('xhigh', 'medium', 'low') and raises on anything else, and
-// `high` -- which reads like it belongs and is the one every summary of this feature
-// claims exists -- is precisely what it raises on.
-enum class ReasoningEffort : std::uint8_t { Default, Low, Medium, XHigh };
+// How hard the model is asked to think.
+// - Qwen3 (Qwen3.8): THREE levels ('low', 'medium', 'xhigh'); `high` and `off` are refused.
+// - Qwen4 (Qwen4-35B-A3B): FOUR levels ('off', 'low', 'high', 'xhigh'); `medium` is refused.
+enum class ReasoningEffort : std::uint8_t { Default, Off, Low, Medium, High, XHigh };
 
 // Empty means "leave the checkpoint on its own default" and is the only non-level this
-// accepts. Everything else is either one of the three words or nullopt, so an unknown
-// spelling is refused where it arrives rather than silently rendering as no instruction.
+// accepts. Unknown spellings are refused where they arrive rather than silently rendering
+// as no instruction.
 [[nodiscard]] inline std::optional<ReasoningEffort> parse_reasoning_effort(
-    std::string_view s) noexcept {
+    std::string_view s, Family family = Family::Qwen3) noexcept {
     if (s.empty()) {
         return ReasoningEffort::Default;
     }
     if (s == "low") {
         return ReasoningEffort::Low;
     }
-    if (s == "medium") {
-        return ReasoningEffort::Medium;
-    }
     if (s == "xhigh") {
         return ReasoningEffort::XHigh;
+    }
+    if (family == Family::Qwen4) {
+        if (s == "off") {
+            return ReasoningEffort::Off;
+        }
+        if (s == "high") {
+            return ReasoningEffort::High;
+        }
+        return std::nullopt;
+    }
+    if (s == "medium") {
+        return ReasoningEffort::Medium;
     }
     return std::nullopt;
 }
 
-// The sentences are the checkpoint's OWN, copied verbatim from its chat_template.jinja.
-// They are what the model was tuned against, so they are quoted rather than paraphrased --
-// a better-worded instruction is a different instruction.
-//
-// MEDIUM IS DELIBERATELY EMPTY, and that is the template's behaviour, not an omission
-// here: it sets reasoning_instructions only for xhigh and low, so medium is the level that
-// says nothing at all. Note that this makes medium CHEAPER than the checkpoint's own
-// default -- the template defaults to xhigh, so the fullest instruction is what an
-// unconfigured run already gets.
+// The sentences are each checkpoint family's OWN, copied verbatim from its template/encoder.
+// - Qwen3: MEDIUM is deliberately empty; XHigh and Low carry Qwen3.8's tuned sentences.
+// - Qwen4: `encoding_qwen4.py` / `chat_template.jinja` emit exact
+//   "Reasoning effort is set to {xhigh|high|low|off}." (defaulting to high if unset).
 [[nodiscard]] inline constexpr std::string_view reasoning_instructions_for(
-    ReasoningEffort e) noexcept {
+    ReasoningEffort e, Family family = Family::Qwen3) noexcept {
+    if (family == Family::Qwen4) {
+        switch (e) {
+        case ReasoningEffort::XHigh:
+            return "Reasoning effort is set to xhigh.";
+        case ReasoningEffort::High:
+            return "Reasoning effort is set to high.";
+        case ReasoningEffort::Low:
+            return "Reasoning effort is set to low.";
+        case ReasoningEffort::Off:
+            return "Reasoning effort is set to off.";
+        case ReasoningEffort::Medium:
+        case ReasoningEffort::Default:
+            break;
+        }
+        return {};
+    }
     switch (e) {
     case ReasoningEffort::XHigh:
         return "Reasoning effort is set to xhigh. Please think carefully through the task, "
@@ -60,6 +79,8 @@ enum class ReasoningEffort : std::uint8_t { Default, Low, Medium, XHigh };
     case ReasoningEffort::Low:
         return "Reasoning effort is set to low. Keep your thinking brief and focused, "
                "moving directly to the conclusion without unnecessary elaboration.";
+    case ReasoningEffort::Off:
+    case ReasoningEffort::High:
     case ReasoningEffort::Medium:
     case ReasoningEffort::Default:
         break;
@@ -68,7 +89,7 @@ enum class ReasoningEffort : std::uint8_t { Default, Low, Medium, XHigh };
 }
 
 enum class ToolCallSyntax : std::uint8_t {
-    QwenXml, // <tool_call><function=...><parameter=...> — default for Qwen3
+    QwenXml, // <tool_call><function=...><parameter=...> — shared by Qwen3 and Qwen4
 };
 
 struct FamilyTraits {
@@ -79,19 +100,34 @@ struct FamilyTraits {
         "You have access to the following functions:\n\n"
         "<tools>";
     std::string_view tools_suffix_head = "</tools>\n\n";
-    // Generation scaffold after <|im_start|>assistant\n
+    // Qwen3 wraps tool results in `<tool_response>` inside a `user` turn;
+    // Qwen4 uses a dedicated `tool` role turn without `<tool_response>` tags.
+    bool tool_response_as_tool_role = false;
+    // Generation scaffold after `<|im_start|>assistant\n`.
     bool prime_think = true;
+    // Qwen3 emits `<think>\n`; Qwen4 (`encoding_qwen4.py`) emits `<think>` with no newline.
+    bool prime_think_newline = true;
 };
 
 [[nodiscard]] inline constexpr FamilyTraits traits_for(Family family) noexcept {
     FamilyTraits t;
     t.family = family;
-    // Only Qwen3 is loadable today; other families refuse at tokenizer load. When a
-    // later Qwen checkpoint needs different specials or framing, add a Family enumerator
-    // and a branch here — do not edit the ReAct loop.
     if (family == Family::Qwen3) {
         t.tool_syntax = ToolCallSyntax::QwenXml;
+        t.tool_response_as_tool_role = false;
         t.prime_think = true;
+        t.prime_think_newline = true;
+    } else if (family == Family::Qwen4) {
+        t.tool_syntax = ToolCallSyntax::QwenXml;
+        t.tools_preamble =
+            "\n\n# Tools\n\n"
+            "You may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n";
+        t.tools_suffix_head = "</tools>\n\n";
+        t.tool_response_as_tool_role = true;
+        t.prime_think = true;
+        t.prime_think_newline = false;
     }
     return t;
 }

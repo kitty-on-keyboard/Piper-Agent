@@ -62,11 +62,19 @@ include(LmpTest)
 
 option(LMP_BUILD_TESTING "Build the test suite" ON)
 option(LMP_SANITIZE "Build with ASan+UBSan" OFF)
+option(LMP_TSAN "Build with TSan" OFF)
+
+if(LMP_SANITIZE AND LMP_TSAN)
+  message(FATAL_ERROR "LMP_SANITIZE and LMP_TSAN are mutually exclusive")
+endif()
 
 if(LMP_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
                       -fno-sanitize-recover=undefined)
   add_link_options(-fsanitize=address,undefined)
+elseif(LMP_TSAN)
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
 endif()
 
 add_subdirectory(third_party)

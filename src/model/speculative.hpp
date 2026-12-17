@@ -277,7 +277,8 @@ class SpeculativeDecoder {
   private:
     [[nodiscard]] std::vector<TokenId> propose(std::span<const TokenId> context,
                                                const std::function<bool(TokenId)>& is_special,
-                                               const TokenMask* mask, SpecForward& fwd);
+                                               const TokenMask* mask, SpecForward& fwd,
+                                               bool& produced_raw);
 
     // Consume the deferred prefix: forward it, leaving `row_` valid and `pending_` empty.
     void flush(SpecForward& fwd);

@@ -33,6 +33,7 @@
 //
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "src/model/backend.hpp"
 #include "src/security/blast_radius.hpp"
@@ -153,6 +154,17 @@ struct ExecOutcome {
 // existed, was tested, and never fired on real input. See the launcher table in the .cpp.
 [[nodiscard]] std::string t1_compat_rewrite(const std::string& command);
 
+struct SeatbeltOptions {
+    // When true, omit workspace and home toolchain-cache write rules so the subprocess
+    // cannot mutate the workspace (used by SyntaxChecker and git probes).
+    bool read_only_workspace = false;
+    // When true, deny even loopback network bind/connect (pure `(deny network*)`).
+    bool deny_network = false;
+    // Optional relative task write-scope restrictions mirrored from Registry.
+    std::vector<std::string> allowed_write_paths;
+    std::vector<std::string> denied_write_paths;
+};
+
 // Runs `command` via /bin/sh -c inside the granted tier. T0 refuses (that is its
 // meaning); T2 refuses when no container runtime is usable -- refusal, not silent
 // downgrade to T1, because a silent downgrade is exactly the unsafe_host default v1
@@ -166,11 +178,14 @@ struct ExecOutcome {
                                         const std::string& command,
                                         const std::string& workspace_root,
                                         const std::string& cwd, const ExecLimits& limits,
-                                        const model::CancelToken* cancel = nullptr);
+                                        const model::CancelToken* cancel = nullptr,
+                                        const SeatbeltOptions* seatbelt_opts = nullptr);
 
 // The Seatbelt profile source for a given root -- exposed for the tests that prove the
 // jail holds by attempting to break it (S17 phase 5 exit criterion).
 [[nodiscard]] std::string seatbelt_profile(const std::string& workspace_root);
+[[nodiscard]] std::string seatbelt_profile(const std::string& workspace_root,
+                                           const SeatbeltOptions& opts);
 
 // --- T2 --------------------------------------------------------------------
 //

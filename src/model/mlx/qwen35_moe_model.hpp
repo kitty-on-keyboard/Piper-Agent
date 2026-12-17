@@ -22,6 +22,8 @@
 #include "activations.hpp"
 #include "gated_delta.hpp"
 #include "kv_cache.hpp"
+#include "ngram_store.hpp"
+#include "qsa_attention.hpp"
 #include "quant_attention.hpp"
 #include "moe_trace.hpp"
 #include "switch_glu.hpp"
@@ -45,31 +47,52 @@ public:
     // Off by default: most runs never send an image, and the tower is 0.92 GB.
     bool load(const std::string& model_dir, bool with_vision = false) {
         prefix_ = "language_model.model.";
+        lm_head_key_ = "language_model.lm_head";
         load_error_.clear();
         keep_vision_ = with_vision;
+        vision_loaded_ = false;
+        mtp_loaded_ = false;
+        mtp_inline_ = false;
+        mtp_block_size_ = 0;
+        ngram_store_.clear();
+
         if (!load_qwen35_moe_config(model_dir, cfg_)) {
             return false;
         }
-        // Refuse an unrecognised architecture BEFORE reading ~16 GB of weights. The
-        // alternative is what this path used to do: build the MoE graph regardless, then
-        // fail on a missing expert tensor at the first token with the whole checkpoint
-        // already resident and wired.
+        // Refuse an unrecognised architecture BEFORE reading ~16-20 GB of weights.
+        arch_ = cfg_.arch();
         ffn_ = cfg_.ffn_kind();
-        if (ffn_ == FfnKind::Unknown) {
+        if (arch_ == BackboneArch::Unknown || ffn_ == FfnKind::Unknown) {
             load_error_ = "unsupported architecture: model_type=\"" + cfg_.model_type +
-                          "\" (this build knows qwen3_5 / qwen3_5_text dense and "
-                          "qwen3_5_moe / qwen3_5_moe_text)";
+                          "\" (this build knows qwen3_5 / qwen3_5_text dense, "
+                          "qwen3_5_moe / qwen3_5_moe_text, and qwen4_moe / qwen4_moe_text)";
             return false;
         }
-        if (!weights_.load_directory(model_dir)) {
-            return false;
+
+        if (arch_ == BackboneArch::Qwen4) {
+            // Map PLE n-gram tables read-only via POSIX mmap (never wired into Metal RAM)
+            // before loading backbone weights, then tell WeightStore to skip them.
+            if (!ngram_store_.load_directory(model_dir, cfg_, load_error_)) {
+                return false;
+            }
+            if (!weights_.load_directory(model_dir, is_ngram_table_key)) {
+                return false;
+            }
+        } else {
+            if (!weights_.load_directory(model_dir)) {
+                return false;
+            }
         }
+
         sanitize_weights();
         if (ffn_ == FfnKind::Moe && fuse_gate_up_enabled()) {
             fuse_expert_gate_up();
         }
         if (ffn_ == FfnKind::Dense && fuse_gate_up_enabled()) {
             fuse_dense_shared_x();
+        }
+        if (arch_ == BackboneArch::Qwen4) {
+            init_inline_mtp();
         }
         reset_cache();
         cfg_.vocab_size = cfg_.vocab_size > 0 ? cfg_.vocab_size : 248320;
@@ -97,16 +120,44 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool is_qwen4() const noexcept { return arch_ == BackboneArch::Qwen4; }
+    [[nodiscard]] bool has_inline_mtp() const noexcept { return mtp_inline_; }
+    [[nodiscard]] const NgramStore& ngram_store() const noexcept { return ngram_store_; }
+    [[nodiscard]] const WeightStore& weight_store() const noexcept { return weights_; }
+
     [[nodiscard]] bool vision_loaded() const noexcept { return vision_loaded_; }
     [[nodiscard]] const Qwen35VisionTower& vision() const noexcept { return vision_; }
     [[nodiscard]] const Qwen35VisionConfig& vision_config() const noexcept {
         return vision_cfg_;
     }
 
+    struct PleCache {
+        std::optional<mx::array> conv_state;
+        std::vector<std::int32_t> prev_tokens;
+
+        struct Snapshot {
+            std::optional<mx::array> conv_state;
+            std::vector<std::int32_t> prev_tokens;
+        };
+
+        void restore(const Snapshot& s) {
+            conv_state = s.conv_state;
+            prev_tokens = s.prev_tokens;
+        }
+
+        void collect_live(std::vector<mx::array>& out) const {
+            if (conv_state) {
+                out.push_back(*conv_state);
+            }
+        }
+    };
+
     void reset_cache() {
         kv_caches_.assign(static_cast<std::size_t>(cfg_.num_hidden_layers), KVCache{});
         qkv_caches_.assign(static_cast<std::size_t>(cfg_.num_hidden_layers), QuantizedKVCache{});
+        idx_caches_.assign(static_cast<std::size_t>(cfg_.num_hidden_layers), QsaIndexerCache{});
         ssm_caches_.assign(static_cast<std::size_t>(cfg_.num_hidden_layers), SsmCache{});
+        ple_caches_.assign(static_cast<std::size_t>(cfg_.num_hidden_layers), PleCache{});
         // The MTP head keeps its own KV. Leaving it across a target reset (or a
         // Restore that rewound the target) pairs a fresh target hidden with a
         // draft cache from a position the target never kept -- silent wrong drafts
@@ -191,18 +242,17 @@ public:
         // restore() cannot silently mis-pair a snapshot with a layer if the hybrid schedule
         // ever changes.
         std::vector<SsmCache::Snapshot> ssm;
+        std::vector<PleCache::Snapshot> ple;
     };
 
     [[nodiscard]] CacheCheckpoint checkpoint() const {
         CacheCheckpoint cp;
         cp.seq_len = cache_seq_len();
         cp.ssm.reserve(ssm_caches_.size());
-        // ONE eval of every live SSM buffer, not one eval per layer. snapshot() would
-        // mx::eval conv_state and delta_state separately for each linear layer -- dozens
-        // of Metal round-trips for handles the previous forward already computed.
-        // SpecPhases put that on the dense MTP hot path at ~5 ms/block.
+        cp.ple.reserve(ple_caches_.size());
+        // ONE eval of every live SSM + PLE buffer, not one eval per layer.
         std::vector<mx::array> live;
-        live.reserve(ssm_caches_.size() * 2);
+        live.reserve(ssm_caches_.size() * 2 + ple_caches_.size());
         for (const auto& c : ssm_caches_) {
             if (c.conv_state) {
                 live.push_back(*c.conv_state);
@@ -211,11 +261,17 @@ public:
                 live.push_back(*c.delta_state);
             }
         }
+        for (const auto& c : ple_caches_) {
+            c.collect_live(live);
+        }
         if (!live.empty()) {
             mx::eval(live);
         }
         for (const auto& c : ssm_caches_) {
             cp.ssm.push_back({c.conv_state, c.delta_state, c.offset});
+        }
+        for (const auto& c : ple_caches_) {
+            cp.ple.push_back({c.conv_state, c.prev_tokens});
         }
         return cp;
     }
@@ -234,22 +290,37 @@ public:
         for (auto& c : qkv_caches_) {
             c.truncate_to(cp.seq_len);
         }
+        for (auto& c : idx_caches_) {
+            c.truncate_to(cp.seq_len);
+        }
         const std::size_t n = std::min(ssm_caches_.size(), cp.ssm.size());
         for (std::size_t i = 0; i < n; ++i) {
             ssm_caches_[i].restore(cp.ssm[i]);
+        }
+        const std::size_t np = std::min(ple_caches_.size(), cp.ple.size());
+        for (std::size_t i = 0; i < np; ++i) {
+            ple_caches_[i].restore(cp.ple[i]);
         }
     }
 
     void eval_caches() {
         std::vector<mx::array> live;
-        live.reserve((kv_caches_.size() + qkv_caches_.size() * 3 + ssm_caches_.size()) * 2);
+        live.reserve((kv_caches_.size() + qkv_caches_.size() * 3 + idx_caches_.size() +
+                      ssm_caches_.size() + ple_caches_.size()) *
+                     2);
         for (const auto& c : kv_caches_) {
             c.collect_live(live);
         }
         for (const auto& c : qkv_caches_) {
             c.collect_live(live);
         }
+        for (const auto& c : idx_caches_) {
+            c.collect_live(live);
+        }
         for (const auto& c : ssm_caches_) {
+            c.collect_live(live);
+        }
+        for (const auto& c : ple_caches_) {
             c.collect_live(live);
         }
         if (!live.empty()) {
@@ -287,26 +358,30 @@ public:
     // SAME code the model runs; a copy of these bodies in the driver would drift, and
     // the profile would then describe a forward pass nobody executes (S19.3).
     mx::array forward_moe(int layer, const mx::array& x) const {
-        const std::string p = prefix_ + "layers." + std::to_string(layer) + ".mlp.";
         if (ablation() == Ablate::mlp) {
             return mx::zeros_like(x);
         }
+        return forward_moe_at(prefix_ + "layers." + std::to_string(layer) + ".mlp.", x, layer);
+    }
+
+    mx::array forward_moe_at(const std::string& p, const mx::array& x, int trace_layer) const {
         const mx::array gate_logits = weights_.linear(x, p + "gate");
-        auto [inds, scores] = lmp::model::mlxl::moe_topk(gate_logits, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
+        auto [inds, scores] =
+            lmp::model::mlxl::moe_topk(gate_logits, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
         // Diagnostic capture (S19.3). Off unless LMP_MOE_TRACE is set; see moe_trace.hpp
         // for why it is a runtime branch rather than a compile-time one, and why a traced
         // run's throughput figures must be discarded.
-        if (MoeTrace::instance().enabled() && x.shape()[1] == 1) {
+        if (trace_layer >= 0 && MoeTrace::instance().enabled() && x.shape()[1] == 1) {
             mx::array ids = mx::astype(mx::reshape(inds, {-1}), mx::int32);
             mx::eval(ids);
-            MoeTrace::instance().record(layer, ids.data<int>(),
+            MoeTrace::instance().record(trace_layer, ids.data<int>(),
                                         static_cast<std::size_t>(ids.size()));
         }
         mx::array y = mx::zeros_like(x);
         if (ablation() != Ablate::routed) {
             y = lmp::model::mlxl::switch_glu(
-                x, weights_, p + "switch_mlp.gate_proj", p + "switch_mlp.up_proj", p + "switch_mlp.down_proj", inds,
-                p + "switch_mlp.gate_up_proj");
+                x, weights_, p + "switch_mlp.gate_proj", p + "switch_mlp.up_proj",
+                p + "switch_mlp.down_proj", inds, p + "switch_mlp.gate_up_proj");
             y = mx::sum(mx::multiply(y, mx::expand_dims(scores, -1)), -2);
         }
 
@@ -452,6 +527,33 @@ public:
         const mx::array e = embed_tokens(token_ids);
         const mx::array h_cast =
             hidden.dtype() == e.dtype() ? hidden : mx::astype(hidden, e.dtype());
+        if (arch_ == BackboneArch::Qwen4) {
+            // Matches mlx-vlm `Qwen4ExpMTPDraftModel` and llama.cpp `qwen4exp::graph_mtp`:
+            // `h_cast` is the pre-mixer [1, S, hc * d] hyper-connection residual stream.
+            const int B = static_cast<int>(e.shape()[0]);
+            const int hc = cfg_.hc_count;
+            const int d = cfg_.hidden_size;
+            const mx::array proj_e = weights_.linear(
+                rms_norm(e, "mtp.pre_fc_norm_embedding.weight"), "mtp.fc_embedding");
+            const mx::array h_streams = mx::reshape(
+                rms_norm(h_cast, "mtp.pre_fc_norm_hidden.weight"), {B, seq_len, hc, d});
+            const mx::array proj_h = weights_.linear(h_streams, "mtp.fc_hidden");
+            mx::array h = mx::reshape(
+                mx::add(mx::expand_dims(proj_e, -2), proj_h), {B, seq_len, hc * d});
+
+            const std::string p = "mtp.layers.0.";
+            auto [attn_in, attn_inject] =
+                forward_gated_residual(p + "attn_hyper_connection.", h, /*use_combine=*/true);
+            const mx::array attn_out = forward_qsa_self_attn(
+                p + "self_attn.", attn_in, mtp_cache_, mtp_idx_cache_, seq_len);
+            h = hc_inject(h, attn_out, *attn_inject);
+
+            auto [mlp_in, mlp_inject] =
+                forward_gated_residual(p + "mlp_hyper_connection.", h, /*use_combine=*/true);
+            const mx::array mlp_out = forward_moe_at(p + "mlp.", mlp_in, /*trace_layer=*/-1);
+            return hc_inject(h, mlp_out, *mlp_inject);
+        }
+
         mx::array h = mx::concatenate({rms_norm(e, "mtp.pre_fc_norm_embedding.weight"),
                                        rms_norm(h_cast, "mtp.pre_fc_norm_hidden.weight")},
                                       -1);
@@ -466,6 +568,21 @@ public:
         return rms_norm(h, "mtp.norm.weight");
     }
 
+    // Projects an MTP hidden state to vocab logits. On Qwen4 the MTP hidden state is
+    // the pre-mixer [1, S, hc * d] stream so chaining stays exact, and `mtp.hyper_connection_mixer`
+    // collapses it to [1, S, d] before `lm_head`.
+    [[nodiscard]] mx::array mtp_logits_from_hidden(const mx::array& h) const {
+        if (arch_ == BackboneArch::Qwen4) {
+            const mx::Dtype target_dt =
+                weights_.get("mtp.hyper_connection_mixer.hc_norm.weight").dtype();
+            const mx::array h_cast = h.dtype() == target_dt ? h : mx::astype(h, target_dt);
+            auto [mixed, _] =
+                forward_gated_residual("mtp.hyper_connection_mixer.", h_cast, /*use_combine=*/false);
+            return logits_from_hidden(mixed);
+        }
+        return logits_from_hidden(h);
+    }
+
     // The head's cache is its own; the target's rollback never touches it, so partial
     // acceptance has to trim it explicitly (MtpProposer owns that decision).
     void mtp_trim(int n) {
@@ -473,11 +590,13 @@ public:
             const int keep = mtp_cache_.offset > n ? mtp_cache_.offset - n : 0;
             mtp_cache_.truncate_to(keep);
             mtp_qcache_.truncate_to(keep);
+            mtp_idx_cache_.truncate_to(keep);
         }
     }
     void mtp_reset() {
         mtp_cache_ = KVCache{};
         mtp_qcache_ = QuantizedKVCache{};
+        mtp_idx_cache_.clear();
     }
 
     // Force the last hidden row onto the device BEFORE the prefill-chunk clear_cache.
@@ -535,10 +654,13 @@ public:
 
 private:
     std::string prefix_;
+    std::string lm_head_key_{"language_model.lm_head"};
     Qwen35MoeConfig cfg_{};
+    BackboneArch arch_{BackboneArch::Qwen35};
     FfnKind ffn_{FfnKind::Moe};
     std::string load_error_;
     bool mtp_loaded_ = false;
+    bool mtp_inline_ = false;
     int mtp_block_size_ = 0;
     bool keep_vision_ = false;
     bool vision_loaded_ = false;
@@ -549,15 +671,19 @@ private:
     // The draft head keeps its own pair for the same reason it keeps its own KVCache:
     // the target's rollback must never reach it.
     QuantizedKVCache mtp_qcache_{};
+    QsaIndexerCache mtp_idx_cache_{};
     std::optional<mx::array> last_hidden_;
     WeightStore weights_;
+    NgramStore ngram_store_;
     std::vector<KVCache> kv_caches_;
     // Parallel to kv_caches_ and empty until a context gets long enough to be worth
     // converting. `kv_caches_[l].offset` stays the single source of truth for the token
     // count either way -- rope reads it, cache_seq_len() reads it, and restore() rolls it
     // back -- so the quantized cache mirrors that number rather than owning a second one.
     std::vector<QuantizedKVCache> qkv_caches_;
+    std::vector<QsaIndexerCache> idx_caches_;
     std::vector<SsmCache> ssm_caches_;
+    std::vector<PleCache> ple_caches_;
 
     // LMP_FUSE_GATE_UP=0 is the control arm. Default on; read once, because a getenv
     // per layer would itself be a load-time cost and a getenv per token would be worse.
@@ -580,60 +706,58 @@ private:
     // The eval() before the erase is load-bearing. mx::concatenate is lazy, so dropping
     // the map's references first would leave the fused array holding its inputs alive
     // through the graph and free nothing -- 11 GB of experts would be resident twice.
+    void fuse_expert_gate_up_at(const std::string& p) {
+        const std::string g = p + "gate_proj";
+        const std::string u = p + "up_proj";
+        const std::string f = p + "gate_up_proj";
+        if (!weights_.is_quantized(g) || !weights_.is_quantized(u)) {
+            return; // dense layer, or an unquantized export: nothing to fuse
+        }
+        const QuantWeight qg = weights_.quant(g);
+        const QuantWeight qu = weights_.quant(u);
+        if (qg.group_size != qu.group_size || qg.bits != qu.bits ||
+            qg.mode != qu.mode || qg.biases.has_value() != qu.biases.has_value()) {
+            return;
+        }
+        if (qg.weight.ndim() != 3 || qu.weight.ndim() != 3 ||
+            qg.weight.shape()[0] != qu.weight.shape()[0] ||
+            qg.weight.shape()[1] != qu.weight.shape()[1] ||
+            qg.weight.shape()[2] != qu.weight.shape()[2]) {
+            return; // unequal halves would make split(2) the wrong cut
+        }
+        mx::array w = mx::concatenate({qg.weight, qu.weight}, 1);
+        mx::array sc = mx::concatenate({qg.scales, qu.scales}, 1);
+        std::vector<mx::array> force{w, sc};
+        std::optional<mx::array> bi;
+        if (qg.biases && qu.biases) {
+            bi = mx::concatenate({*qg.biases, *qu.biases}, 1);
+            force.push_back(*bi);
+        }
+        mx::eval(force);
+        weights_.set(f + ".weight", w);
+        weights_.set(f + ".scales", sc);
+        if (bi) {
+            weights_.set(f + ".biases", *bi);
+        }
+        weights_.remap_quant_spec(g, f);
+        for (const std::string& half : {g, u}) {
+            weights_.erase(half + ".weight");
+            weights_.erase(half + ".scales");
+            weights_.erase(half + ".biases");
+        }
+    }
+
     void fuse_expert_gate_up() {
         for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
-            const std::string p =
-                prefix_ + "layers." + std::to_string(layer) + ".mlp.switch_mlp.";
-            const std::string g = p + "gate_proj";
-            const std::string u = p + "up_proj";
-            const std::string f = p + "gate_up_proj";
-            if (!weights_.is_quantized(g) || !weights_.is_quantized(u)) {
-                continue; // dense layer, or an unquantized export: nothing to fuse
-            }
-            const QuantWeight qg = weights_.quant(g);
-            const QuantWeight qu = weights_.quant(u);
-            // Fusing across two different quantization schemes would silently reinterpret
-            // one half's scales under the other's grouping. Refuse rather than guess --
-            // this checkpoint overrides bits per key for the ROUTER, so unequal specs
-            // inside one layer are a real shape a future export could take.
-            if (qg.group_size != qu.group_size || qg.bits != qu.bits ||
-                qg.mode != qu.mode || qg.biases.has_value() != qu.biases.has_value()) {
-                continue;
-            }
-            if (qg.weight.ndim() != 3 || qu.weight.ndim() != 3 ||
-                qg.weight.shape()[0] != qu.weight.shape()[0] ||
-                qg.weight.shape()[1] != qu.weight.shape()[1] ||
-                qg.weight.shape()[2] != qu.weight.shape()[2]) {
-                continue; // unequal halves would make split(2) the wrong cut
-            }
-            // Axis 1 is the output-row axis: [experts, out, in]. Grouping lives on the
-            // last (input) axis, so stacking rows leaves every group boundary intact.
-            mx::array w = mx::concatenate({qg.weight, qu.weight}, 1);
-            mx::array sc = mx::concatenate({qg.scales, qu.scales}, 1);
-            std::vector<mx::array> force{w, sc};
-            std::optional<mx::array> bi;
-            if (qg.biases && qu.biases) {
-                bi = mx::concatenate({*qg.biases, *qu.biases}, 1);
-                force.push_back(*bi);
-            }
-            mx::eval(force);
-            weights_.set(f + ".weight", w);
-            weights_.set(f + ".scales", sc);
-            if (bi) {
-                weights_.set(f + ".biases", *bi);
-            }
-            for (const std::string& half : {g, u}) {
-                weights_.erase(half + ".weight");
-                weights_.erase(half + ".scales");
-                weights_.erase(half + ".biases");
-            }
+            fuse_expert_gate_up_at(prefix_ + "layers." + std::to_string(layer) +
+                                   ".mlp.switch_mlp.");
+        }
+        if (arch_ == BackboneArch::Qwen4) {
+            fuse_expert_gate_up_at("mtp.layers.0.mlp.switch_mlp.");
         }
         // Hand the halves back to the OS rather than leaving them in MLX's allocator
         // cache. Measured: without this the process finishes load holding 12.79 GB of
         // cache against 1.44 GB unfused, for the same 18.24 GB active and 19.00 GB peak.
-        // It is reclaimable and so it is not a leak, but on a 48 GB host that also runs
-        // two editors it is 11 GB of apparent headroom that is not headroom -- the exact
-        // accounting error that made 38 GB look survivable (see model_limits.cpp).
         mx::clear_cache();
     }
 
@@ -686,6 +810,9 @@ private:
             weights_.set(out_key + ".biases", *bi);
         }
         for (const std::string& b : bases) {
+            if (b == out_key) {
+                continue;
+            }
             weights_.erase(b + ".weight");
             weights_.erase(b + ".scales");
             weights_.erase(b + ".biases");
@@ -707,45 +834,238 @@ private:
         mx::clear_cache();
     }
 
-    void sanitize_weights() {
-        auto& w = weights_.mutable_weights();
+    void init_inline_mtp() {
+        for (const char* key : {"mtp.pre_fc_norm_embedding.weight",
+                                "mtp.pre_fc_norm_hidden.weight",
+                                "mtp.hyper_connection_mixer.hc_norm.weight",
+                                "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+                                "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+                                "mtp.fc_embedding.weight",
+                                "mtp.fc_hidden.weight",
+                                "mtp.layers.0.self_attn.q_proj.weight"}) {
+            if (!weights_.has(key)) {
+                return;
+            }
+        }
+        mtp_cache_ = KVCache{};
+        mtp_qcache_ = QuantizedKVCache{};
+        mtp_idx_cache_.clear();
+        mtp_block_size_ = cfg_.mtp_block_size >= 2 ? cfg_.mtp_block_size : 4;
+        mtp_loaded_ = true;
+        mtp_inline_ = true;
+    }
 
-        // Mirrors mlx-lm's Qwen3.5-MoE sanitize(): the RMSNorm "+1" shift and the
-        // conv1d axis fixup are only needed for raw (unconverted) HF checkpoints.
-        // LM Studio's pre-converted MLX checkpoints already have conv1d weights in
-        // MLX layout (last dim == 1) and never ship MTP weights, so applying the
-        // shift unconditionally would corrupt every norm weight in the model.
-        bool has_mtp_weights = false;
+    static bool is_qwen4_fold_one_norm(std::string_view key) noexcept {
+        return key.ends_with(".q_layernorm.weight") ||
+               key.ends_with(".k_layernorm.weight") ||
+               key.ends_with(".q_norm.weight") ||
+               key.ends_with(".k_norm.weight") ||
+               key.ends_with(".hc_norm.weight") ||
+               key.ends_with(".norm_key.weight") ||
+               key.ends_with(".norm_query.weight") ||
+               key.ends_with(".norm_conv.weight") ||
+               key.ends_with(".pre_fc_norm_embedding.weight") ||
+               key.ends_with(".pre_fc_norm_hidden.weight");
+    }
+
+    static std::string normalize_qwen4_key(std::string_view key) {
+        if (key.rfind("model.language_model.", 0) == 0) {
+            return "model." + std::string(key.substr(std::string_view("model.language_model.").size()));
+        }
+        if (key.rfind("language_model.model.", 0) == 0) {
+            return "model." + std::string(key.substr(std::string_view("language_model.model.").size()));
+        }
+        if (key.rfind("language_model.", 0) == 0) {
+            return std::string(key.substr(std::string_view("language_model.").size()));
+        }
+        if (key.rfind("model.vision_tower.", 0) == 0) {
+            return "vision_tower." + std::string(key.substr(std::string_view("model.vision_tower.").size()));
+        }
+        if (key.rfind("model.visual.", 0) == 0) {
+            return "vision_tower." + std::string(key.substr(std::string_view("model.visual.").size()));
+        }
+        if (key.rfind("visual.", 0) == 0) {
+            return "vision_tower." + std::string(key.substr(std::string_view("visual.").size()));
+        }
+        if (key.rfind("model.mtp.", 0) == 0) {
+            return "mtp." + std::string(key.substr(std::string_view("model.mtp.").size()));
+        }
+        return std::string(key);
+    }
+
+    void sanitize_qwen4_weights() {
+        auto& w = weights_.mutable_weights();
+        prefix_ = "model.";
+        lm_head_key_ = "lm_head";
+
+        // Detect whether zero-centered RMSNorms (`w` for `1 + w`) need folding BEFORE
+        // normalizing prefixes. Mirrors ml-explore/mlx-lm `qwen4_exp/checkpoint.py`:
+        //   - Raw HF (`model.language_model.*`, unsanitized conv1d, `shard_i`) -> fold
+        //   - mlx-vlm (`language_model.*`, unmerged `block_inject_weight` / `shards.i`) -> fold
+        //   - mlx-lm (`model.layers.*`, pre-merged `input_mix_weight_down`, per-head) -> already folded
         bool has_unsanitized_conv1d = false;
+        bool has_hf_lm_prefix = false;
+        bool has_vlm_lm_prefix = false;
+        bool has_block_inject = false;
         for (const auto& [key, val] : w) {
-            if (key.find("mtp.") != std::string::npos) {
-                has_mtp_weights = true;
+            if (key.rfind("model.language_model.", 0) == 0) {
+                has_hf_lm_prefix = true;
+            } else if (key.rfind("language_model.", 0) == 0) {
+                has_vlm_lm_prefix = true;
+            }
+            if (key.ends_with("block_inject_weight.weight")) {
+                has_block_inject = true;
             }
             if (key.find("conv1d.weight") != std::string::npos && val.ndim() == 3 &&
                 val.shape()[2] != 1) {
                 has_unsanitized_conv1d = true;
             }
         }
-        const bool should_shift_norm_weights = has_mtp_weights || has_unsanitized_conv1d;
+        bool ngram_flat_shards = false;
+        for (int ple_id : cfg_.ple_layer_ids) {
+            if (const auto* lt = ngram_store_.layer(ple_id - 1)) {
+                if (lt->layout == NgramStore::Layout::FlatShards) {
+                    ngram_flat_shards = true;
+                }
+            }
+        }
+        const bool fold_one =
+            has_unsanitized_conv1d || has_hf_lm_prefix ||
+            (has_vlm_lm_prefix && (has_block_inject || ngram_flat_shards));
+
+        // Normalize `quant_specs_` keys in lockstep so mixed-bit specs (e.g. oQ4e-mtp
+        // 8-bit hyper-connections & MTP vs 4-bit experts) match after key normalization.
+        {
+            auto& qs = weights_.mutable_quant_specs();
+            std::unordered_map<std::string, QuantSpec> normalized_qs;
+            normalized_qs.reserve(qs.size());
+            for (auto& [k, spec] : qs) {
+                normalized_qs.emplace(normalize_qwen4_key(k), std::move(spec));
+            }
+            qs = std::move(normalized_qs);
+        }
+
+        std::unordered_map<std::string, mx::array> out;
+        out.reserve(w.size());
+        std::vector<mx::array> to_eval;
+
+        for (auto& [orig_key, val] : w) {
+            std::string key = normalize_qwen4_key(orig_key);
+
+            const bool is_vision = key.rfind("vision_tower.", 0) == 0;
+            if (is_vision && !keep_vision_) {
+                continue;
+            }
+            if (is_vision) {
+                out.emplace(std::move(key), std::move(val));
+                continue;
+            }
+            // Drop n-gram hash constants (already verified by NgramStore) and any stray
+            // n-gram weights.
+            if (key.ends_with("ple_embedding.layer_multipliers") ||
+                key.ends_with("ple_embedding.ngram_heads_vocab_sizes") ||
+                key.ends_with("ple_embedding.ngram_heads_offsets") ||
+                is_ngram_table_key(key)) {
+                continue;
+            }
+            // Raw HF stacked expert weights -> switch_mlp.{gate,up,down}_proj.weight.
+            if (key.ends_with("mlp.experts.gate_up_proj")) {
+                const std::string base =
+                    key.substr(0, key.size() - std::string_view("experts.gate_up_proj").size());
+                const int E = static_cast<int>(val.shape()[0]);
+                const int out2 = static_cast<int>(val.shape()[1]);
+                const int in_d = static_cast<int>(val.shape()[2]);
+                const int mid = out2 / 2;
+                mx::array g = mx::slice(val, {0, 0, 0}, {E, mid, in_d});
+                mx::array u = mx::slice(val, {0, mid, 0}, {E, out2, in_d});
+                to_eval.push_back(g);
+                to_eval.push_back(u);
+                out.emplace(base + "switch_mlp.gate_proj.weight", std::move(g));
+                out.emplace(base + "switch_mlp.up_proj.weight", std::move(u));
+                continue;
+            }
+            if (key.ends_with("mlp.experts.down_proj")) {
+                const std::string base =
+                    key.substr(0, key.size() - std::string_view("experts.down_proj").size());
+                out.emplace(base + "switch_mlp.down_proj.weight", std::move(val));
+                continue;
+            }
+
+            mx::array v = std::move(val);
+            if (key.find("conv1d.weight") != std::string::npos && v.ndim() == 3 &&
+                v.shape()[2] != 1) {
+                v = mx::moveaxis(v, 2, 1);
+                to_eval.push_back(v);
+            }
+            if (fold_one && is_qwen4_fold_one_norm(key) && v.ndim() == 1) {
+                v = mx::add(v, mx::astype(mx::array(1.0f), v.dtype()));
+                to_eval.push_back(v);
+            }
+            out.emplace(std::move(key), std::move(v));
+        }
+
+        if (!to_eval.empty()) {
+            mx::eval(to_eval);
+        }
+        w = std::move(out);
+
+        // Merge `block_inject_weight` into `input_mix_weight_down` along axis 0 when
+        // both exist with compatible layouts (single matmul per hyper-connection).
+        std::vector<std::string> inject_prefixes;
+        for (const auto& [k, _] : w) {
+            if (k.ends_with("block_inject_weight.weight")) {
+                inject_prefixes.push_back(
+                    k.substr(0, k.size() - std::string_view("block_inject_weight.weight").size()));
+            }
+        }
+        for (const std::string& p : inject_prefixes) {
+            const std::string down = p + "input_mix_weight_down";
+            const std::string inj = p + "block_inject_weight";
+            if (!weights_.has(down + ".weight")) {
+                continue;
+            }
+            if (weights_.is_quantized(down) && weights_.is_quantized(inj)) {
+                (void)fuse_quant_out_rows({down, inj}, down);
+            } else if (!weights_.is_quantized(down) && !weights_.is_quantized(inj)) {
+                mx::array merged = mx::concatenate(
+                    {weights_.get(down + ".weight"), weights_.get(inj + ".weight")}, 0);
+                mx::eval(merged);
+                weights_.set(down + ".weight", std::move(merged));
+                weights_.erase(inj + ".weight");
+            }
+        }
+    }
+
+    void sanitize_weights() {
+        if (arch_ == BackboneArch::Qwen4) {
+            sanitize_qwen4_weights();
+            return;
+        }
+        auto& w = weights_.mutable_weights();
+
+        // Mirrors mlx-lm's Qwen3.5-MoE sanitize(): the RMSNorm "+1" shift and the
+        // conv1d axis fixup are only needed for raw (unconverted) HF checkpoints,
+        // detected strictly from unsanitized conv1d layout `(C, 1, K)` (never from
+        // `mtp.*` presence, which would corrupt pre-converted checkpoints with inline MTP).
+        bool has_unsanitized_conv1d = false;
+        for (const auto& [key, val] : w) {
+            if (key.find("conv1d.weight") != std::string::npos && val.ndim() == 3 &&
+                val.shape()[2] != 1) {
+                has_unsanitized_conv1d = true;
+            }
+        }
+        const bool should_shift_norm_weights = has_unsanitized_conv1d;
 
         std::vector<std::pair<std::string, mx::array>> updated;
         std::vector<std::string> to_erase;
 
         for (auto& [key, val] : w) {
-            // `vision_tower.*` used to be dropped here unconditionally, which is the
-            // whole reason this product could not see: the weights ship in the same
-            // shards, and load threw them away before anything could ask. They are kept
-            // when the caller asked for vision and dropped otherwise, so a text-only run
-            // still pays neither the 0.92 GB nor the load time.
             const bool is_vision = key.find("vision_tower") != std::string::npos;
             if (key.find("mtp.") != std::string::npos || (is_vision && !keep_vision_)) {
                 to_erase.push_back(key);
                 continue;
             }
             if (is_vision) {
-                // The vision tower is unquantized bf16 and shares none of the text
-                // stack's fixups -- no conv1d axis move, no RMSNorm "+1" shift (its
-                // norms are LayerNorm, with their own bias).
                 continue;
             }
             if (key.find("conv1d.weight") != std::string::npos && val.ndim() == 3 &&
@@ -760,16 +1080,6 @@ private:
                  key.ends_with(".q_norm.weight") ||
                  key.ends_with(".k_norm.weight"))) {
                 if (val.ndim() == 1) {
-                    // astype, not a bare mx::array(1.0f). mlx-lm writes `v + 1.0`, and a
-                    // Python float is weakly typed, so the weight stays bf16; the C++
-                    // scalar is a strongly typed float32 array and would promote it.
-                    // These are norm weights -- they multiply into rms_norm on every
-                    // step, including model.norm before lm_head -- so a float32 one puts
-                    // float32 back into the residual stream, which is the same fault that
-                    // cost 3x in forward_gated_delta. No checkpoint here trips
-                    // should_shift_norm_weights (it needs mtp weights or an unsanitized
-                    // conv1d), so this is latent rather than measured: it costs nothing
-                    // today and is wrong for the first checkpoint that does trip it.
                     updated.emplace_back(key, mx::add(val, mx::astype(mx::array(1.0f),
                                                                       val.dtype())));
                     to_erase.push_back(key);
@@ -782,12 +1092,221 @@ private:
         for (auto& [k, v] : updated) {
             w.insert_or_assign(std::move(k), std::move(v));
         }
+    }
 
+    // Qwen4 GatedResidual (hyper-connection stream mix + optional per-stream inject gate).
+    std::pair<mx::array, std::optional<mx::array>> forward_gated_residual(
+        const std::string& p, const mx::array& hyper, bool use_combine) const {
+        const int B = static_cast<int>(hyper.shape()[0]);
+        const int S = static_cast<int>(hyper.shape()[1]);
+        const int hc = cfg_.hc_count;
+        const int d = cfg_.hidden_size;
+        const int lr = cfg_.hc_lowrank;
+
+        const mx::array normed = group_rms_norm(
+            hyper, weights_.get(p + "hc_norm.weight"), d, cfg_.rms_norm_eps);
+        const mx::array down_full = weights_.linear(normed, p + "input_mix_weight_down");
+        const mx::array inv_hc = mx::array(1.0f / static_cast<float>(hc), normed.dtype());
+        const int down_cols = static_cast<int>(down_full.shape()[2]);
+        const mx::array down_lo =
+            down_cols > lr ? mx::slice(down_full, {0, 0, 0}, {B, S, lr}) : down_full;
+        mx::array w = silu(mx::multiply(down_lo, inv_hc));
+        w = mx::sigmoid(weights_.linear(w, p + "input_mix_weight_up"));
+        w = mx::reshape(w, {B, S, hc, d});
+        mx::array mixed =
+            mx::mean(mx::multiply(w, mx::reshape(normed, {B, S, hc, d})), -2);
+        if (!use_combine) {
+            return {std::move(mixed), std::nullopt};
+        }
+        const mx::array inject_raw =
+            down_cols >= lr + hc
+                ? mx::slice(down_full, {0, 0, lr}, {B, S, lr + hc})
+                : weights_.linear(normed, p + "block_inject_weight");
+        const mx::array two = mx::array(2.0f, normed.dtype());
+        mx::array inject = mx::multiply(two, mx::sigmoid(mx::multiply(inject_raw, inv_hc)));
+        return {std::move(mixed), std::move(inject)};
+    }
+
+    [[nodiscard]] mx::array hc_inject(const mx::array& hyper, const mx::array& x,
+                                      const mx::array& inject) const {
+        const int B = static_cast<int>(x.shape()[0]);
+        const int S = static_cast<int>(x.shape()[1]);
+        const int hc_dim = cfg_.hc_count * cfg_.hidden_size;
+        const mx::array scaled =
+            mx::multiply(mx::expand_dims(x, -2), mx::expand_dims(inject, -1));
+        return mx::add(hyper, mx::reshape(scaled, {B, S, hc_dim}));
+    }
+
+    mx::array forward_ple_layer(int layer, const mx::array& hidden,
+                                const std::vector<std::int32_t>& host_ids) {
+        const std::string p = prefix_ + "layers." + std::to_string(layer) + ".ple.";
+        const int B = static_cast<int>(hidden.shape()[0]);
+        const int S = static_cast<int>(hidden.shape()[1]);
+        const int d = cfg_.hidden_size;
+        const int hc = cfg_.hc_count;
+        const int hc_dim = hc * d;
+
+        PleCache& cache = ple_caches_[static_cast<std::size_t>(layer)];
+        const mx::array emb = ngram_store_.lookup_mlx(
+            layer, host_ids.data(), host_ids.size(), cache.prev_tokens, hidden.dtype());
+
+        const mx::array key = mx::reshape(
+            group_rms_norm(weights_.linear(emb, p + "key_proj"),
+                           weights_.get(p + "norm_key.weight"), d, cfg_.rms_norm_eps),
+            {B, S, hc, d});
+        const mx::array value = weights_.linear(emb, p + "value_proj");
+        const mx::array query = mx::reshape(
+            group_rms_norm(hidden, weights_.get(p + "norm_query.weight"), d, cfg_.rms_norm_eps),
+            {B, S, hc, d});
+
+        const mx::array inv_sqrt_d =
+            mx::array(1.0f / std::sqrt(static_cast<float>(d)), mx::float32);
+        mx::array gate = mx::multiply(
+            mx::sum(mx::multiply(mx::astype(key, mx::float32), mx::astype(query, mx::float32)),
+                    -1, /*keepdims=*/true),
+            inv_sqrt_d);
+        gate = mx::multiply(
+            mx::sqrt(mx::maximum(mx::abs(gate), mx::array(1e-6f, mx::float32))),
+            mx::sign(gate));
+        const mx::array sig = mx::astype(mx::sigmoid(gate), value.dtype());
+        const mx::array gated =
+            mx::reshape(mx::multiply(sig, mx::expand_dims(value, -2)), {B, S, hc_dim});
+
+        const mx::array normed_gated = group_rms_norm(
+            gated, weights_.get(p + "norm_conv.weight"), d, cfg_.rms_norm_eps);
+        const int state_len = (cfg_.ple_conv_kernel_size - 1) * cfg_.ngram_size;
+        const mx::array conv_state = cache.conv_state.value_or(
+            mx::zeros({B, state_len, hc_dim}, hidden.dtype()));
+        const mx::array full = mx::concatenate({conv_state, normed_gated}, 1);
+        cache.conv_state = mx::contiguous(
+            mx::slice(full, {0, full.shape()[1] - state_len, 0}, {B, full.shape()[1], hc_dim}));
+        const mx::array conv_out = silu(mx::conv1d(
+            full, weights_.get(p + "conv1d.weight"), /*stride=*/1, /*padding=*/0,
+            /*dilation=*/cfg_.ngram_size, /*groups=*/hc_dim));
+        return mx::add(gated, conv_out);
+    }
+
+    mx::array forward_qsa_self_attn(const std::string& p, const mx::array& h,
+                                    KVCache& kv_cache, QsaIndexerCache& idx_cache,
+                                    int /*seq_len*/) {
+        namespace ff = mx::fast;
+        const int B = static_cast<int>(h.shape()[0]);
+        const int L = static_cast<int>(h.shape()[1]);
+        const int n_heads = cfg_.num_attention_heads;
+        const int n_kv = cfg_.num_key_value_heads;
+        const int head_dim = cfg_.head_dim;
+        const int rotary_dim = static_cast<int>(head_dim * cfg_.partial_rotary_factor);
+
+        mx::array q_out = weights_.linear(h, p + "q_proj");
+        mx::array k = weights_.linear(h, p + "k_proj");
+        mx::array v = weights_.linear(h, p + "v_proj");
+
+        const mx::array q_heads = mx::reshape(q_out, {B, L, n_heads, head_dim * 2});
+        const std::vector<mx::array> qg = mx::split(q_heads, 2, -1);
+        mx::array queries = mx::reshape(qg[0], {B, L, n_heads * head_dim});
+        mx::array gate = mx::reshape(qg[1], {B, L, n_heads * head_dim});
+
+        queries = mx::transpose(
+            mx::reshape(ff::rms_norm(
+                            mx::reshape(queries, {B, L, n_heads, head_dim}),
+                            weights_.get(p + "q_norm.weight"), cfg_.rms_norm_eps),
+                        {B, L, n_heads, head_dim}),
+            {0, 2, 1, 3});
+        k = mx::transpose(
+            mx::reshape(ff::rms_norm(
+                            mx::reshape(k, {B, L, n_kv, head_dim}),
+                            weights_.get(p + "k_norm.weight"), cfg_.rms_norm_eps),
+                        {B, L, n_kv, head_dim}),
+            {0, 2, 1, 3});
+        v = mx::transpose(mx::reshape(v, {B, L, n_kv, head_dim}), {0, 2, 1, 3});
+
+        const int offset = kv_cache.offset;
+        queries = ff::rope(queries, rotary_dim, false, cfg_.rope_theta, 1.0f, offset);
+        k = ff::rope(k, rotary_dim, false, cfg_.rope_theta, 1.0f, offset);
+
+        auto [k_cat, v_cat] = kv_cache.update_and_fetch(k, v);
+        const std::optional<QsaSelection> selection =
+            qsa_select_blocks(cfg_, weights_, p, h, idx_cache);
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        mx::array attn = mx::zeros({1}, h.dtype());
+        if (selection.has_value()) {
+            attn = qsa_sparse_sdpa(queries, k_cat, v_cat, *selection, scale);
+        } else {
+            if (idx_cache.kv.keys && idx_cache.kv.values) {
+                kv_cache.keys =
+                    mx::depends({*kv_cache.keys}, {*idx_cache.kv.keys, *idx_cache.kv.values})[0];
+            }
+            attn = ff::scaled_dot_product_attention(
+                queries, k_cat, v_cat, scale, (L > 1) ? "causal" : "");
+        }
+        attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {B, L, n_heads * head_dim});
+        attn = mx::multiply(attn, mx::sigmoid(gate));
+        return weights_.linear(attn, p + "o_proj");
+    }
+
+    mx::array forward_qwen4_hidden(const mx::array& input_ids, int seq_len) {
+        std::vector<std::int32_t> host_ids;
+        if (!cfg_.ple_layer_ids.empty()) {
+            mx::array ids_i32 = mx::astype(mx::reshape(input_ids, {-1}), mx::int32);
+            mx::eval(ids_i32);
+            const std::int32_t* p = ids_i32.data<std::int32_t>();
+            host_ids.assign(p, p + static_cast<std::size_t>(seq_len));
+        }
+        mx::array h = apply_embed_splices(embed_tokens(input_ids), seq_len);
+        if (MoeTrace::instance().enabled() && seq_len == 1) {
+            if (!host_ids.empty()) {
+                MoeTrace::instance().set_token(host_ids[0]);
+            } else {
+                mx::array t = mx::astype(mx::reshape(input_ids, {-1}), mx::int32);
+                mx::eval(t);
+                MoeTrace::instance().set_token(t.data<int>()[0]);
+            }
+        }
+        h = mx::tile(h, {1, 1, cfg_.hc_count});
+
+        for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+            if (cfg_.ple_index_for(layer) >= 0) {
+                h = mx::add(h, forward_ple_layer(layer, h, host_ids));
+            }
+            const std::string lp = prefix_ + "layers." + std::to_string(layer) + ".";
+            auto [attn_in, attn_inject] =
+                forward_gated_residual(lp + "attn_hyper_connection.", h, /*use_combine=*/true);
+            mx::array attn_out = mx::zeros_like(attn_in);
+            if (cfg_.is_linear_layer(layer)) {
+                if (ablation() != Ablate::delta) {
+                    attn_out = forward_gated_delta(
+                        lp + "linear_attn.", attn_in,
+                        ssm_caches_[static_cast<std::size_t>(layer)], seq_len);
+                }
+            } else {
+                attn_out = forward_qsa_self_attn(
+                    lp + "self_attn.", attn_in,
+                    kv_caches_[static_cast<std::size_t>(layer)],
+                    idx_caches_[static_cast<std::size_t>(layer)], seq_len);
+            }
+            h = hc_inject(h, attn_out, *attn_inject);
+
+            auto [mlp_in, mlp_inject] =
+                forward_gated_residual(lp + "mlp_hyper_connection.", h, /*use_combine=*/true);
+            h = hc_inject(h, forward_ffn(layer, mlp_in), *mlp_inject);
+        }
+
+        if (mtp_loaded_) {
+            // Qwen4 MTP consumes the pre-mixer [1, S, hc_count * hidden_size] state.
+            last_hidden_ = h;
+        }
+        auto [out, _] =
+            forward_gated_residual(prefix_ + "hyper_connection_mixer.", h, /*use_combine=*/false);
+        return out;
     }
 
     // The layer stack, shared verbatim by forward_logits and forward_logits_all so the two
     // cannot drift apart. Returns the final-normed hidden state, [1, seq_len, hidden].
     mx::array forward_hidden(const mx::array& input_ids, int seq_len) {
+        if (arch_ == BackboneArch::Qwen4) {
+            return forward_qwen4_hidden(input_ids, seq_len);
+        }
         mx::array h = apply_embed_splices(embed_tokens(input_ids), seq_len);
         if (MoeTrace::instance().enabled() && seq_len == 1) {
             mx::array t = mx::astype(mx::reshape(input_ids, {-1}), mx::int32);
@@ -859,7 +1378,7 @@ private:
         if (cfg_.tie_word_embeddings) {
             return weights_.tied_logits(h, prefix_ + "embed_tokens");
         }
-        return weights_.linear(h, "language_model.lm_head");
+        return weights_.linear(h, lm_head_key_);
     }
 
     mx::array forward_gated_delta(const std::string& p, const mx::array& inputs, SsmCache& cache, int /*seq_len*/) {
@@ -942,7 +1461,8 @@ private:
         cache.offset += S;
 
         mx::array norm_w = weights_.get(p + "norm.weight");
-        mx::array gated = lmp::model::mlxl::precise_rms_norm_gated(out, z, norm_w, cfg_.rms_norm_eps);
+        mx::array gated = lmp::model::mlxl::precise_rms_norm_gated(
+            out, z, norm_w, cfg_.rms_norm_eps, cfg_.uses_sigmoid_gdn_gate());
         mx::array flat = mx::reshape(gated, {B, S, value_dim});
         return weights_.linear(flat, p + "out_proj");
     }

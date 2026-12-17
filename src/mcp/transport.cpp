@@ -45,6 +45,8 @@ FdTransport::FdTransport(int read_fd, int write_fd, int stderr_fd)
     if (::pipe(wake) != 0) {
         throw std::system_error(errno, std::generic_category(), "pipe (transport wakeup)");
     }
+    (void)::fcntl(wake[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(wake[1], F_SETFD, FD_CLOEXEC);
     wake_read_fd_ = wake[0];
     wake_write_fd_ = wake[1];
 }

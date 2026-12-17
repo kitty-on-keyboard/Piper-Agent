@@ -669,6 +669,38 @@ TEST(sampler_ignores_non_finite_logits_and_non_positive_penalty) {
     CHECK_EQ(pick.id, TokenId{1});
 }
 
+TEST(mtp_filtered_first_draft_trims_head_cache_before_fallback) {
+    const std::vector<TokenId> seq = repetitive_sequence(400);
+    const std::size_t start = 100;
+
+    ScriptForward fwd(seq, start);
+    fwd.mtp = true;
+    SpecConfig cfg;
+    cfg.enabled = true;
+    cfg.mtp_block_size = 3;
+
+    SpeculativeDecoder dec(deterministic_params(), cfg);
+    std::vector<TokenId> history(seq.begin(), seq.begin() + static_cast<long>(start));
+    dec.seed(fwd.initial_row());
+    // Seed forward's hidden state with one plain step so MTP actually proposes on step 2.
+    std::vector<TokenId> recent;
+    SpecStep s0 = dec.step(nullptr, recent, std::span<const TokenId>(history), true,
+                           [](TokenId) { return false; }, fwd);
+    REQUIRE(!s0.committed.empty());
+    for (TokenId t : s0.committed) {
+        history.push_back(t);
+    }
+
+    // Mark EVERY token as special so propose() filters out raw[0] and returns empty.
+    // The speculative appends made inside MtpProposer::propose() must be trimmed!
+    const std::size_t trimmed_before = fwd.mtp_trimmed;
+    SpecStep s1 = dec.step(nullptr, recent, std::span<const TokenId>(history), true,
+                           [](TokenId) { return true; }, fwd);
+    REQUIRE(!s1.committed.empty());
+    CHECK(!s1.speculated);
+    CHECK(fwd.mtp_trimmed > trimmed_before);
+}
+
 TEST(suffix_proposer_reclaims_evicted_nodes) {
     draft::Config cfg;
     cfg.min_match_len = 2;

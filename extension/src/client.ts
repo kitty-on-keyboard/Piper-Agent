@@ -1,8 +1,63 @@
-/** ~/Library/Logs/LM_Pipe/sidecar-stderr.log, created on first use. */
+/** ~/Library/Logs/LM_Pipe/sidecar-stderr.log, created on first use with private permissions. */
+const MAX_STDERR_LOG_BYTES = 10 * 1024 * 1024;
 function stderrLogPath(): string {
   const dir = join(homedir(), "Library", "Logs", "LM_Pipe");
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* best effort */
+  }
   return join(dir, "sidecar-stderr.log");
+}
+
+function appendStderrLog(chunk: Buffer): void {
+  const logPath = stderrLogPath();
+  try {
+    const st = lstatSync(logPath);
+    if (st.isSymbolicLink()) return;
+    if (st.size > MAX_STDERR_LOG_BYTES) {
+      try {
+        renameSync(logPath, `${logPath}.prev`);
+      } catch {
+        /* best effort rotate */
+      }
+    }
+  } catch {
+    /* file may not exist yet */
+  }
+  const fd = openSync(
+    logPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0),
+    0o600
+  );
+  try {
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      /* best effort tighten pre-existing log mode */
+    }
+    writeSync(fd, chunk);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function killProcessGroup(proc: ChildProcess | undefined, sig: NodeJS.Signals): void {
+  if (!proc) return;
+  if (typeof proc.pid === "number" && proc.pid > 0 && process.platform !== "win32") {
+    try {
+      process.kill(-proc.pid, sig);
+      return;
+    } catch {
+      /* fall through to direct child kill */
+    }
+  }
+  try {
+    proc.kill(sig);
+  } catch {
+    /* ignore already-exited */
+  }
 }
 
 // Protocol client: spawns the sidecar and speaks lmp/* over stdio (spec S4, S12.3).
@@ -13,7 +68,17 @@ function stderrLogPath(): string {
 
 import { spawn, ChildProcess } from "child_process";
 import { EventEmitter } from "events";
-import { appendFileSync, mkdirSync } from "fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  writeSync,
+} from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { StringDecoder } from "string_decoder";
@@ -95,7 +160,10 @@ export class SidecarClient extends EventEmitter {
     this.stdoutDecoder = new StringDecoder("utf8");
     this.stderrDecoder = new StringDecoder("utf8");
     this.stderrTail = [];
-    const proc = spawn(binaryPath, [], { stdio: ["pipe", "pipe", "pipe"] });
+    const proc = spawn(binaryPath, [], {
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
     this.proc = proc;
 
     proc.on("error", (err: Error) => {
@@ -110,6 +178,12 @@ export class SidecarClient extends EventEmitter {
     proc.stdin?.on("error", (err: Error) => {
       this.settlePending(`sidecar stdin error: ${err.message}`);
     });
+    proc.stdout?.on("error", (err: Error) => {
+      this.settlePending(`sidecar stdout error: ${err.message}`);
+    });
+    proc.stderr?.on("error", () => {
+      /* stderr pipe error is non-fatal */
+    });
     proc.stdout?.on("data", (chunk: Buffer) => this.onStdout(chunk));
     proc.stderr?.on("data", (chunk: Buffer) => {
       // PERSISTED, not just tailed. The 40-line buffer below is what a notification can
@@ -121,7 +195,7 @@ export class SidecarClient extends EventEmitter {
       // Appended synchronously and best-effort: a stderr sink that can itself throw
       // during a crash is worse than none.
       try {
-        appendFileSync(stderrLogPath(), chunk);
+        appendStderrLog(chunk);
       } catch {
         /* the tail below still works */
       }
@@ -166,7 +240,7 @@ export class SidecarClient extends EventEmitter {
       this.stopTimer = setTimeout(() => {
         this.stopTimer = undefined;
         if (this.proc === proc && proc.exitCode === null) {
-          proc.kill("SIGKILL");
+          killProcessGroup(proc, "SIGKILL");
         }
       }, 3000);
     }
@@ -177,7 +251,7 @@ export class SidecarClient extends EventEmitter {
       clearTimeout(this.stopTimer);
       this.stopTimer = undefined;
     }
-    this.proc?.kill("SIGKILL");
+    killProcessGroup(this.proc, "SIGKILL");
   }
 
   private onStdout(chunk: Buffer): void {

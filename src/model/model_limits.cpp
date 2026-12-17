@@ -1,13 +1,36 @@
 #include "src/model/model_limits.hpp"
 
-#include <fstream>
-#include <iterator>
+#include <filesystem>
 #include <limits>
 #include <string_view>
 
 #include "src/model/mlx/qwen35_moe_config.hpp"
+#include "src/platform/fs.hpp"
 
 namespace lmp::model {
+
+Family detect_model_family(const std::string& model_dir) {
+    mlxl::Qwen35MoeConfig cfg;
+    if (mlxl::load_qwen35_moe_config(model_dir, cfg) &&
+        cfg.arch() == mlxl::BackboneArch::Qwen4) {
+        return Family::Qwen4;
+    }
+    return Family::Qwen3;
+}
+
+std::string resolve_tokenizer_json(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path primary = fs::path(model_dir) / "tokenizer.json";
+    if (fs::is_regular_file(primary, ec)) {
+        return primary.string();
+    }
+    const fs::path compat = fs::path(model_dir) / "tokenizer-compat" / "tokenizer.json";
+    if (fs::is_regular_file(compat, ec)) {
+        return compat.string();
+    }
+    return primary.string();
+}
 
 int load_max_position_embeddings(const std::string& model_dir) {
     return mlxl::load_max_position_embeddings(model_dir);
@@ -85,20 +108,21 @@ bool checkpoint_declares_vision(const std::string& model_dir) {
 // naming it, cannot occur: the name IS the variable the caller has to set.
 bool supports_reasoning_effort(const std::string& model_dir) {
     constexpr std::string_view kNeedle = "reasoning_effort";
-    for (const char* rel : {"/chat_template.jinja", "/tokenizer_config.json"}) {
-        std::ifstream in(model_dir + rel, std::ios::binary);
-        if (!in) {
+    constexpr std::size_t kMaxTemplateBytes = 4ULL * 1024ULL * 1024ULL;
+    for (const char* rel : {"/chat_template.jinja", "/tokenizer-compat/chat_template.jinja",
+                            "/tokenizer_config.json", "/encoding_qwen4.py"}) {
+        const platform::FileContents fc =
+            platform::read_file_whole(model_dir + rel, kMaxTemplateBytes);
+        if (!fc.ok()) {
             continue;
         }
-        const std::string body((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-        if (body.find(kNeedle) != std::string::npos) {
+        if (fc.bytes.find(kNeedle) != std::string::npos) {
             return true;
         }
         // The file was readable and does not mention it. That is an ANSWER, not a miss,
         // so do not fall through to the next candidate and risk a stale second copy
         // contradicting the template the loader will actually use.
-        if (!body.empty()) {
+        if (!fc.bytes.empty()) {
             return false;
         }
     }

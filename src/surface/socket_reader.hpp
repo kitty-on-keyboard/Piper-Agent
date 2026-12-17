@@ -4,6 +4,7 @@
 // Allows lmp_sidecar --worker --serve to hold model weights resident in memory
 // across multiple task slices, eliminating cold-load latency on Apple Silicon.
 //
+#include <csignal>
 #include <optional>
 #include <string>
 
@@ -33,7 +34,8 @@ struct DaemonConfig {
 [[nodiscard]] std::optional<int> forward_to_daemon(
     const std::string& socket_path, const std::string& task_path, bool jsonl,
     bool auto_approve_irreversible = false, bool auto_approve_all = false,
-    const std::string& on_ask = "", const std::string& on_ask_default = "wait");
+    const std::string& on_ask = "", const std::string& on_ask_default = "wait",
+    const std::string& orch_webhook = "");
 
 class DaemonListener {
   public:
@@ -45,9 +47,9 @@ class DaemonListener {
     // Bind and listen on socket_path. Writes pid_path. Returns false on error.
     [[nodiscard]] bool start();
 
-    // Accept next client connection with idle timeout.
-    // Returns client fd >= 0, or -1 on idle timeout or error.
-    [[nodiscard]] int accept_client();
+    // Accept next client connection with idle timeout (and optional async-signal stop flag).
+    // Returns client fd >= 0, or -1 on idle timeout, stop flag, or error.
+    [[nodiscard]] int accept_client(const volatile std::sig_atomic_t* stop_flag = nullptr);
 
     void stop();
 
@@ -56,6 +58,7 @@ class DaemonListener {
   private:
     DaemonConfig config_;
     int listen_fd_ = -1;
+    int lock_fd_ = -1;
     bool bound_ = false;
 };
 

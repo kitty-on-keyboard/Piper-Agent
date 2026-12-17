@@ -100,9 +100,11 @@ SpecResult SpecVerifier::verify(std::span<const TokenId> draft,
         }
         double resid_sum = 0.0;
         for (float v : residual) {
-            resid_sum += static_cast<double>(v);
+            if (std::isfinite(v) && v > 0.0F) {
+                resid_sum += static_cast<double>(v);
+            }
         }
-        if (resid_sum <= 0.0) {
+        if (!std::isfinite(resid_sum) || resid_sum <= 0.0) {
             // The whole row was the rejected token. Fall back to the row itself rather
             // than returning nothing -- the floor (accepted is never empty) is what stops
             // a decode loop from hanging.

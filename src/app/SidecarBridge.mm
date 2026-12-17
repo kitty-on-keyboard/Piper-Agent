@@ -10,11 +10,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,15 +26,44 @@ extern char** environ;
 
 namespace {
 
+constexpr std::size_t kMaxStdoutLineBytes = 16U * 1024U * 1024U;
+constexpr std::size_t kMaxStderrLineBytes = 1U * 1024U * 1024U;
+
+int ensure_fd_above_stdio(int fd) {
+    if (fd < 0 || fd >= 3) return fd;
+    const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    ::close(fd);
+    return moved;
+}
+
 std::filesystem::path app_stderr_log_path() {
     const char* home = std::getenv("HOME");
+    if (home && *home) {
+        std::filesystem::path dir = std::filesystem::path(home) / "Library" / "Logs" / "LM_Pipe";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        ::chmod(dir.c_str(), 0700);
+        return dir / "app-sidecar-stderr.log";
+    }
     std::filesystem::path dir =
-        (home && *home) ? (std::filesystem::path(home) / "Library" / "Logs" / "LM_Pipe")
-                        : std::filesystem::temp_directory_path();
+        std::filesystem::temp_directory_path() / ("piper-logs-" + std::to_string(::getuid()));
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     ::chmod(dir.c_str(), 0700);
     return dir / "app-sidecar-stderr.log";
+}
+
+int open_stderr_log_fd() {
+    const std::filesystem::path p = app_stderr_log_path();
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return -1;
+        }
+    }
+    return fd;
 }
 
 std::string resolve_sidecar_binary() {
@@ -50,8 +81,22 @@ std::string resolve_sidecar_binary() {
     return "lmp_sidecar";
 }
 
-void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
-    std::lock_guard<std::mutex> lock(mu);
+struct SidecarState {
+    std::atomic<bool> running{false};
+    std::atomic<pid_t> pid{-1};
+    std::mutex write_mu;
+    int in_write_fd{-1};
+    std::mutex stderr_mu;
+    std::condition_variable stderr_cv;
+    bool stderr_done{false};
+    std::deque<std::string> stderr_tail;
+    std::mutex cb_mu;
+    void (^on_message)(NSString*) = nil;
+    void (^on_exit)(int, NSArray<NSString*>*) = nil;
+};
+
+bool write_all_locked(int fd, const char* data, std::size_t len) {
+    if (fd < 0) return false;
     std::size_t off = 0;
     while (off < len) {
         const ssize_t n = ::write(fd, data + off, len - off);
@@ -60,20 +105,16 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else {
-            break;
+            return false;
         }
     }
+    return true;
 }
 
 } // namespace
 
 @implementation SidecarBridge {
-    std::atomic<bool> _runningFlag;
-    std::atomic<pid_t> _pid;
-    int _inWriteFd;
-    std::mutex _writeMutex;
-    std::mutex _stderrMutex;
-    std::deque<std::string> _stderrTail;
+    std::shared_ptr<SidecarState> _state;
     std::thread _stdoutThread;
     std::thread _stderrThread;
     std::thread _waitThread;
@@ -82,23 +123,46 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _runningFlag.store(false);
-        _pid.store(-1);
-        _inWriteFd = -1;
+        _state = std::make_shared<SidecarState>();
     }
     return self;
 }
 
 - (void)dealloc {
+    {
+        std::lock_guard<std::mutex> lock(_state->cb_mu);
+        _state->on_message = nil;
+        _state->on_exit = nil;
+    }
     [self stopSidecar];
 }
 
+- (void (^)(NSString*))onMessage {
+    std::lock_guard<std::mutex> lock(_state->cb_mu);
+    return _state->on_message;
+}
+
+- (void)setOnMessage:(void (^)(NSString*))onMessage {
+    std::lock_guard<std::mutex> lock(_state->cb_mu);
+    _state->on_message = [onMessage copy];
+}
+
+- (void (^)(int, NSArray<NSString*>*))onExit {
+    std::lock_guard<std::mutex> lock(_state->cb_mu);
+    return _state->on_exit;
+}
+
+- (void)setOnExit:(void (^)(int, NSArray<NSString*>*))onExit {
+    std::lock_guard<std::mutex> lock(_state->cb_mu);
+    _state->on_exit = [onExit copy];
+}
+
 - (BOOL)running {
-    return _runningFlag.load();
+    return _state->running.load();
 }
 
 - (BOOL)startSidecarWithError:(NSString* _Nullable* _Nullable)errorOut {
-    if (_runningFlag.load()) {
+    if (_state->running.load()) {
         return YES;
     }
     [self joinThreads];
@@ -124,8 +188,21 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
         }
         return NO;
     }
-    for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1], errPipe[0], errPipe[1]}) {
-        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    for (int* fdp : {&inPipe[0], &inPipe[1], &outPipe[0], &outPipe[1], &errPipe[0], &errPipe[1]}) {
+        *fdp = ensure_fd_above_stdio(*fdp);
+        if (*fdp >= 0) {
+            ::fcntl(*fdp, F_SETFD, FD_CLOEXEC);
+        }
+    }
+    if (inPipe[0] < 0 || inPipe[1] < 0 || outPipe[0] < 0 || outPipe[1] < 0 ||
+        errPipe[0] < 0 || errPipe[1] < 0) {
+        for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1], errPipe[0], errPipe[1]}) {
+            if (fd >= 0) ::close(fd);
+        }
+        if (errorOut) {
+            *errorOut = @"failed to prepare stdio pipes for lmp_sidecar";
+        }
+        return NO;
     }
 
     posix_spawn_file_actions_t actions;
@@ -140,10 +217,20 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
     ::posix_spawn_file_actions_addclose(&actions, errPipe[0]);
     ::posix_spawn_file_actions_addclose(&actions, errPipe[1]);
 
+    posix_spawnattr_t attr;
+    ::posix_spawnattr_init(&attr);
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    ::posix_spawnattr_setflags(&attr, flags);
+    ::posix_spawnattr_setpgroup(&attr, 0);
+
     std::string argv0 = binary;
     char* argv[] = {argv0.data(), nullptr};
     pid_t pid = -1;
-    const int rc = ::posix_spawnp(&pid, binary.c_str(), &actions, nullptr, argv, environ);
+    const int rc = ::posix_spawnp(&pid, binary.c_str(), &actions, &attr, argv, environ);
+    ::posix_spawnattr_destroy(&attr);
     ::posix_spawn_file_actions_destroy(&actions);
 
     ::close(inPipe[0]);
@@ -161,24 +248,40 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
     }
 
     {
-        std::lock_guard<std::mutex> lock(_stderrMutex);
-        _stderrTail.clear();
+        std::lock_guard<std::mutex> lock(_state->stderr_mu);
+        _state->stderr_tail.clear();
+        _state->stderr_done = false;
     }
-    _inWriteFd = inPipe[1];
-    _pid.store(pid);
-    _runningFlag.store(true);
+    {
+        std::lock_guard<std::mutex> lock(_state->write_mu);
+        if (_state->in_write_fd >= 0) {
+            ::close(_state->in_write_fd);
+        }
+        _state->in_write_fd = inPipe[1];
+    }
+    _state->pid.store(pid);
+    _state->running.store(true);
 
-    __weak SidecarBridge* weakSelf = self;
+    std::shared_ptr<SidecarState> state = _state;
     const int stdoutFd = outPipe[0];
     const int stderrFd = errPipe[0];
 
-    _stdoutThread = std::thread([weakSelf, stdoutFd]() {
+    _stdoutThread = std::thread([state, stdoutFd]() {
         std::string acc;
         char buf[16384];
+        bool drop_until_nl = false;
         for (;;) {
             const ssize_t n = ::read(stdoutFd, buf, sizeof(buf));
             if (n > 0) {
-                acc.append(buf, static_cast<std::size_t>(n));
+                if (drop_until_nl) {
+                    const char* nl_ptr = static_cast<const char*>(std::memchr(buf, '\n', static_cast<std::size_t>(n)));
+                    if (!nl_ptr) continue;
+                    drop_until_nl = false;
+                    const std::size_t after = static_cast<std::size_t>((nl_ptr - buf) + 1);
+                    acc.append(buf + after, static_cast<std::size_t>(n) - after);
+                } else {
+                    acc.append(buf, static_cast<std::size_t>(n));
+                }
                 std::size_t nl = 0;
                 while ((nl = acc.find('\n')) != std::string::npos) {
                     std::string line = acc.substr(0, nl);
@@ -189,14 +292,21 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
                                                                 length:line.size()
                                                               encoding:NSUTF8StringEncoding];
                     if (nsLine) {
-                        SidecarBridge* strong = weakSelf;
-                        if (strong && strong.onMessage) {
-                            void (^cb)(NSString*) = strong.onMessage;
+                        void (^cb)(NSString*) = nil;
+                        {
+                            std::lock_guard<std::mutex> lock(state->cb_mu);
+                            cb = state->on_message;
+                        }
+                        if (cb) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 cb(nsLine);
                             });
                         }
                     }
+                }
+                if (acc.size() > kMaxStdoutLineBytes) {
+                    acc.clear();
+                    drop_until_nl = true;
                 }
             } else if (n == 0) {
                 break;
@@ -207,28 +317,27 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
         ::close(stdoutFd);
     });
 
-    _stderrThread = std::thread([weakSelf, stderrFd]() {
-        FILE* logFile = std::fopen(app_stderr_log_path().c_str(), "a");
+    _stderrThread = std::thread([state, stderrFd]() {
+        const int logFd = open_stderr_log_fd();
         std::string acc;
         char buf[8192];
         for (;;) {
             const ssize_t n = ::read(stderrFd, buf, sizeof(buf));
             if (n > 0) {
-                if (logFile) {
-                    std::fwrite(buf, 1, static_cast<std::size_t>(n), logFile);
-                    std::fflush(logFile);
+                if (logFd >= 0) {
+                    (void)write_all_locked(logFd, buf, static_cast<std::size_t>(n));
                 }
                 acc.append(buf, static_cast<std::size_t>(n));
                 std::size_t nl = 0;
                 while ((nl = acc.find('\n')) != std::string::npos) {
                     std::string line = acc.substr(0, nl);
                     acc.erase(0, nl + 1);
-                    SidecarBridge* strong = weakSelf;
-                    if (strong) {
-                        std::lock_guard<std::mutex> lock(strong->_stderrMutex);
-                        strong->_stderrTail.push_back(std::move(line));
-                        if (strong->_stderrTail.size() > 80) strong->_stderrTail.pop_front();
-                    }
+                    std::lock_guard<std::mutex> lock(state->stderr_mu);
+                    state->stderr_tail.push_back(std::move(line));
+                    if (state->stderr_tail.size() > 80) state->stderr_tail.pop_front();
+                }
+                if (acc.size() > kMaxStderrLineBytes) {
+                    acc.resize(kMaxStderrLineBytes);
                 }
             } else if (n == 0) {
                 break;
@@ -237,18 +346,20 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
             }
         }
         if (!acc.empty()) {
-            SidecarBridge* strong = weakSelf;
-            if (strong) {
-                std::lock_guard<std::mutex> lock(strong->_stderrMutex);
-                strong->_stderrTail.push_back(std::move(acc));
-                if (strong->_stderrTail.size() > 80) strong->_stderrTail.pop_front();
-            }
+            std::lock_guard<std::mutex> lock(state->stderr_mu);
+            state->stderr_tail.push_back(std::move(acc));
+            if (state->stderr_tail.size() > 80) state->stderr_tail.pop_front();
         }
-        if (logFile) std::fclose(logFile);
+        if (logFd >= 0) ::close(logFd);
         ::close(stderrFd);
+        {
+            std::lock_guard<std::mutex> lock(state->stderr_mu);
+            state->stderr_done = true;
+        }
+        state->stderr_cv.notify_all();
     });
 
-    _waitThread = std::thread([weakSelf, pid]() {
+    _waitThread = std::thread([state, pid]() {
         int status = 0;
         while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
@@ -256,21 +367,32 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
         if (WIFEXITED(status)) code = WEXITSTATUS(status);
         else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
 
-        SidecarBridge* strong = weakSelf;
-        if (!strong) return;
-        strong->_runningFlag.store(false);
-        strong->_pid.store(-1);
+        state->running.store(false);
+        state->pid.store(-1);
+        {
+            std::lock_guard<std::mutex> lock(state->write_mu);
+            if (state->in_write_fd >= 0) {
+                ::close(state->in_write_fd);
+                state->in_write_fd = -1;
+            }
+        }
 
         NSMutableArray<NSString*>* tailArr = [NSMutableArray array];
         {
-            std::lock_guard<std::mutex> lock(strong->_stderrMutex);
-            for (const auto& s : strong->_stderrTail) {
+            std::unique_lock<std::mutex> lock(state->stderr_mu);
+            state->stderr_cv.wait_for(lock, std::chrono::milliseconds(500),
+                                      [&state]() { return state->stderr_done; });
+            for (const auto& s : state->stderr_tail) {
                 NSString* item = [NSString stringWithUTF8String:s.c_str()];
                 if (item) [tailArr addObject:item];
             }
         }
-        if (strong.onExit) {
-            void (^cb)(int, NSArray<NSString*>*) = strong.onExit;
+        void (^cb)(int, NSArray<NSString*>*) = nil;
+        {
+            std::lock_guard<std::mutex> lock(state->cb_mu);
+            cb = state->on_exit;
+        }
+        if (cb) {
             NSArray<NSString*>* frozen = [tailArr copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 cb(code, frozen);
@@ -282,58 +404,70 @@ void write_all_fd(int fd, const char* data, std::size_t len, std::mutex& mu) {
 }
 
 - (BOOL)sendRawJsonLine:(NSString*)jsonLine {
-    if (!_runningFlag.load() || _inWriteFd < 0 || !jsonLine) {
+    if (!_state->running.load() || !jsonLine) {
         return NO;
     }
     NSData* data = [jsonLine dataUsingEncoding:NSUTF8StringEncoding];
     if (!data) return NO;
     std::string frame(static_cast<const char*>(data.bytes), data.length);
     if (frame.empty() || frame.back() != '\n') frame.push_back('\n');
-    write_all_fd(_inWriteFd, frame.data(), frame.size(), _writeMutex);
-    return YES;
+    std::lock_guard<std::mutex> lock(_state->write_mu);
+    if (_state->in_write_fd < 0) return NO;
+    return write_all_locked(_state->in_write_fd, frame.data(), frame.size()) ? YES : NO;
 }
 
 - (void)stopSidecar {
-    const pid_t pid = _pid.load();
-    if (_inWriteFd >= 0) {
-        if (_runningFlag.load()) {
-            const char shutdownReq[] =
-                "{\"jsonrpc\":\"2.0\",\"id\":\"__app_shutdown\",\"method\":\"lmp/shutdown\",\"params\":{}}\n";
-            write_all_fd(_inWriteFd, shutdownReq, sizeof(shutdownReq) - 1, _writeMutex);
-        }
-        {
-            std::lock_guard<std::mutex> lock(_writeMutex);
-            if (_inWriteFd >= 0) {
-                ::close(_inWriteFd);
-                _inWriteFd = -1;
+    // Do NOT clear on_message / on_exit here: `host/restart_sidecar` calls `stopSidecar`
+    // followed by `startSidecarWithError:` and expects registered callbacks to survive.
+    // Callbacks are cleared in `dealloc`.
+    const pid_t pid = _state->pid.load();
+    {
+        std::lock_guard<std::mutex> lock(_state->write_mu);
+        if (_state->in_write_fd >= 0) {
+            if (_state->running.load()) {
+                const char shutdownReq[] =
+                    "{\"jsonrpc\":\"2.0\",\"id\":\"__app_shutdown\",\"method\":\"lmp/shutdown\",\"params\":{}}\n";
+                (void)write_all_locked(_state->in_write_fd, shutdownReq, sizeof(shutdownReq) - 1);
             }
+            ::close(_state->in_write_fd);
+            _state->in_write_fd = -1;
         }
     }
 
-    if (pid > 0 && _runningFlag.load()) {
-        for (int i = 0; i < 30 && _runningFlag.load(); ++i) {
+    if (pid > 0 && _state->running.load()) {
+        for (int i = 0; i < 30 && _state->running.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (_runningFlag.load()) {
-            ::kill(pid, SIGTERM);
-            for (int i = 0; i < 10 && _runningFlag.load(); ++i) {
+        if (_state->running.load()) {
+            ::kill(-pid, SIGTERM);
+            for (int i = 0; i < 10 && _state->running.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
-        if (_runningFlag.load()) {
-            ::kill(pid, SIGKILL);
+        if (_state->running.load()) {
+            ::kill(-pid, SIGKILL);
         }
     }
 
     [self joinThreads];
-    _runningFlag.store(false);
-    _pid.store(-1);
+    _state->running.store(false);
+    _state->pid.store(-1);
 }
 
 - (void)joinThreads {
-    if (_stdoutThread.joinable()) _stdoutThread.join();
-    if (_stderrThread.joinable()) _stderrThread.join();
-    if (_waitThread.joinable()) _waitThread.join();
+    const auto self_id = std::this_thread::get_id();
+    if (_stdoutThread.joinable()) {
+        if (_stdoutThread.get_id() == self_id) _stdoutThread.detach();
+        else _stdoutThread.join();
+    }
+    if (_stderrThread.joinable()) {
+        if (_stderrThread.get_id() == self_id) _stderrThread.detach();
+        else _stderrThread.join();
+    }
+    if (_waitThread.joinable()) {
+        if (_waitThread.get_id() == self_id) _waitThread.detach();
+        else _waitThread.join();
+    }
 }
 
 @end

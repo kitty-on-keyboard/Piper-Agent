@@ -277,6 +277,53 @@ TEST(store_fts5_is_actually_present) {
     CHECK_EQ(store.search("zzyzx").size(), std::size_t{1});
 }
 
+TEST(store_move_keeps_cas_pointer_valid) {
+    Store src = fresh_store();
+    Record r;
+    r.key = "a.txt";
+    r.title = "a.txt";
+    src.put_artifact(r, "hello moved store\n");
+
+    Store moved = std::move(src);
+    const std::optional<Item> cur = moved.current("a.txt");
+    REQUIRE(cur.has_value());
+    CHECK_EQ(moved.artifact_content(*cur).value_or("<missing>"), std::string("hello moved store\n"));
+}
+
+TEST(store_remember_rejects_empty_key_and_dedupes_by_hash) {
+    Store store = fresh_store();
+    bool threw = false;
+    try {
+        (void)store.remember(fact("", "no key"));
+    } catch (const SqlError&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Custom body identical across two distinct artifact contents must supersede, not dedupe.
+    Record r;
+    r.key = "doc.txt";
+    r.title = "doc.txt";
+    r.body = "custom searchable summary";
+    g_now = 1000;
+    const std::int64_t id1 = store.put_artifact(r, "version one");
+    g_now = 2000;
+    const std::int64_t id2 = store.put_artifact(r, "version two");
+    CHECK(id1 != id2);
+    const std::optional<Item> latest = store.current("doc.txt");
+    REQUIRE(latest.has_value());
+    CHECK_EQ(store.artifact_content(*latest).value_or("<missing>"), std::string("version two"));
+}
+
+TEST(store_search_relaxes_to_or_fallback) {
+    Store store = fresh_store();
+    store.remember(fact("a", "alpha protocol timeout"));
+    store.remember(fact("b", "beta socket reset"));
+    const std::vector<Item> hits = store.search("alpha nonexistentterm");
+    REQUIRE(!hits.empty());
+    CHECK_EQ(hits[0].key, std::string("a"));
+}
+
 TEST(check_framework_can_still_fail_here) {
     Store store = fresh_store();
     store.remember(fact("k", "v"));

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -119,7 +120,7 @@ bool wire_working_set(std::size_t& previous) {
 // that found it: `model_memory` at load, `unload_model` at the end. Whatever fixes this
 // next needs to be checked against a real run's BEHAVIOUR, not only against its bytes --
 // this was verified by loading a model and reading two numbers, and that was not enough.
-std::size_t g_cache_limit = 0;
+std::atomic<std::size_t> g_cache_limit{0};
 
 // PUT MLX'S SAFETY VALVE BELOW THE CLIFF INSTEAD OF ABOVE IT.
 //
@@ -164,7 +165,7 @@ void set_memory_ceiling() {
                                       : *working_set;
         mx::set_memory_limit(valve);
         mx::set_cache_limit(*working_set);
-        g_cache_limit = *working_set;
+        g_cache_limit.store(*working_set, std::memory_order_release);
         std::fprintf(stderr, "mlx ceiling: memory=%zu cache=%zu recommended=%zu\n",
                      valve, *working_set, *working_set);
         std::fflush(stderr);
@@ -175,7 +176,7 @@ MemoryReport mlx_memory_report() {
     return {mx::get_active_memory(), mx::get_cache_memory(), mx::get_peak_memory()};
 }
 
-std::size_t mlx_cache_limit() { return g_cache_limit; }
+std::size_t mlx_cache_limit() { return g_cache_limit.load(std::memory_order_acquire); }
 
 MlxBackend::MlxBackend(const platform::Clock& clock) : clock_(clock) {}
 
@@ -200,11 +201,17 @@ MlxBackend::~MlxBackend() {
     }
     const std::size_t prev_wired = impl_->prev_wired_limit;
     const bool wired = impl_->wired;
-    mx::synchronize();
+    try {
+        mx::synchronize();
+    } catch (...) {
+    }
     impl_.reset();
-    mx::clear_cache();
-    if (wired) {
-        mx::set_wired_limit(prev_wired);
+    try {
+        mx::clear_cache();
+        if (wired) {
+            mx::set_wired_limit(prev_wired);
+        }
+    } catch (...) {
     }
 }
 
@@ -215,6 +222,9 @@ LoadStatus MlxBackend::load(const MlxBackendConfig& config) {
     if (config.model_dir.empty()) {
         return {false, "model_dir is required and empty (S7.5)"};
     }
+    // Put MLX's safety valve below jetsam BEFORE allocating 16-20+ GB of checkpoint
+    // weights so an oversized checkpoint fails cleanly instead of hitting OS SIGKILL.
+    set_memory_ceiling();
     impl_ = std::make_unique<Impl>();
     // load() reports absence by returning false, but it can also THROW: mx::load_safetensors
     // on a dtype this MLX cannot parse, or WeightStore::get on a checkpoint whose tensor
@@ -248,13 +258,13 @@ LoadStatus MlxBackend::load(const MlxBackendConfig& config) {
     }
     spec_ = config.speculative;
     if (!config.draft_model_dir.empty()) {
-        // Upstream reports MTP crashing against the MoE target (mlx-vlm #1317), and the
-        // head we ship is split from the dense 27B. Refuse the pairing rather than inherit
-        // a failure that surfaces at first generation.
+        // External qwen3_5_mtp sibling checkpoints remain restricted to the dense Qwen3.5
+        // target; Qwen4 ships inline MTP inside the main checkpoint.
         if (!impl_->model.is_dense()) {
             const std::string why = config.draft_model_dir +
-                                    ": an MTP draft head is only supported on the dense "
-                                    "target (model_type qwen3_5 / qwen3_5_text)";
+                                    ": an external qwen3_5_mtp draft head is only supported on "
+                                    "the dense target (model_type qwen3_5 / qwen3_5_text); "
+                                    "Qwen4 checkpoints load inline MTP weights automatically";
             impl_.reset();
             mx::clear_cache();
             return {false, why};
@@ -283,19 +293,14 @@ LoadStatus MlxBackend::load(const MlxBackendConfig& config) {
             return {false, why};
         }
         spec_.mtp_block_size = static_cast<std::size_t>(impl_->model.mtp_block_size());
-        // A LOADED DRAFT HEAD MEANS SPECULATION IS ON. There is no other reason to name
-        // one: it is 253 MB of resident weights whose only consumer is this path, and
-        // leaving `enabled` at its default made asking for a head cost memory and deliver
-        // nothing. Nobody would have found that from the outside -- the head loads, the
-        // log says so, and decode is simply unchanged.
-        //
-        // LMP_SPECULATIVE still wins over this, in both directions, which is what keeps
-        // the A/B available on one binary: 0 forces the plain path back on with the head
-        // still loaded.
+        spec_.enabled = true;
+    } else if (impl_->model.has_inline_mtp()) {
+        // Qwen4 checkpoints that ship inline `mtp.*` weights (e.g. oQ4e-mtp) automatically
+        // enable speculative decoding; LMP_SPECULATIVE=0 still overrides for A/B runs.
+        spec_.mtp_block_size = static_cast<std::size_t>(impl_->model.mtp_block_size());
         spec_.enabled = true;
     }
     impl_->wired = wire_working_set(impl_->prev_wired_limit);
-    set_memory_ceiling();
     loaded_ = true;
     return {true, {}};
 }
@@ -496,7 +501,7 @@ class MlxSpecForward final : public SpecForward {
         }
         Phase _p(phases_.mtp_logits_ms);
         ++phases_.mtp_logits_calls;
-        mx::array logits = mx::astype(model_.logits_from_hidden_public(hidden_gpu(hidden)),
+        mx::array logits = mx::astype(model_.mtp_logits_from_hidden(hidden_gpu(hidden)),
                                       mx::float32);
         mx::eval(logits);
         const float* data = logits.data<float>();
@@ -514,7 +519,7 @@ class MlxSpecForward final : public SpecForward {
         Phase _p(phases_.mtp_logits_ms);
         ++phases_.mtp_logits_calls;
         mx::array next = mtp_forward_gpu(tok, hidden);
-        mx::array idx = mx::argmax(model_.logits_from_hidden_public(next));
+        mx::array idx = mx::argmax(model_.mtp_logits_from_hidden(next));
         mx::array next_f = mx::astype(next, mx::float32);
         mx::eval({idx, next_f});
         retain_mtp_hidden(std::move(next), next_f, out_hidden);
@@ -527,7 +532,7 @@ class MlxSpecForward final : public SpecForward {
         }
         Phase _p(phases_.mtp_logits_ms);
         ++phases_.mtp_logits_calls;
-        mx::array idx = mx::argmax(model_.logits_from_hidden_public(hidden_gpu(hidden)));
+        mx::array idx = mx::argmax(model_.mtp_logits_from_hidden(hidden_gpu(hidden)));
         mx::eval(idx);
         return static_cast<TokenId>(idx.data<std::uint32_t>()[0]);
     }
@@ -830,9 +835,8 @@ struct ImageRows {
     mx::array rows; // [tokens, hidden]
 };
 
-bool prepare_images(const InferenceTask& task, mlxl::Qwen35MoeModel& model,
-                    std::vector<ContentTag>& tags, std::vector<ImageRows>& out,
-                    std::string& error) {
+bool validate_and_tag_images(const InferenceTask& task, const mlxl::Qwen35MoeModel& model,
+                             std::vector<ContentTag>& tags, std::string& error) {
     if (!model.vision_loaded()) {
         error = "the prompt carries an image but the model was loaded without its vision "
                 "tower";
@@ -843,14 +847,15 @@ bool prepare_images(const InferenceTask& task, mlxl::Qwen35MoeModel& model,
 
     std::size_t previous_end = 0;
     for (const PromptImage& img : task.images) {
-        const std::size_t end = img.pad_offset + static_cast<std::size_t>(img.tokens);
-        if (img.tokens <= 0 || end > task.prompt.size()) {
+        if (img.tokens <= 0 || img.pad_offset > task.prompt.size() ||
+            static_cast<std::size_t>(img.tokens) > task.prompt.size() - img.pad_offset) {
             error = "image at " + std::to_string(img.pad_offset) + " spans " +
                     std::to_string(img.tokens) +
                     " tokens, which does not fit a prompt of " +
                     std::to_string(task.prompt.size());
             return false;
         }
+        const std::size_t end = img.pad_offset + static_cast<std::size_t>(img.tokens);
         // Ascending and non-overlapping: splices_for_chunk walks them in order and
         // rebuilds the chunk by concatenation, so an unsorted list would silently
         // reorder the prompt rather than fail.
@@ -887,16 +892,34 @@ bool prepare_images(const InferenceTask& task, mlxl::Qwen35MoeModel& model,
         }
         const std::size_t patches_in_buf =
             img.patches.size() / static_cast<std::size_t>(img.patch_dim);
-        const mlxl::VisionGrid grid{1, img.grid_h, img.grid_w};
-        const std::size_t expected_patches =
-            static_cast<std::size_t>(img.grid_h) * static_cast<std::size_t>(img.grid_w);
+        const auto gh = static_cast<std::uint64_t>(img.grid_h);
+        const auto gw = static_cast<std::uint64_t>(img.grid_w);
+        if (gh > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) / gw) {
+            error = "image grid dimensions overflow patch count";
+            return false;
+        }
+        const std::size_t expected_patches = static_cast<std::size_t>(gh * gw);
         if (patches_in_buf != expected_patches ||
             patches_in_buf > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             error = "image patch buffer holds " + std::to_string(patches_in_buf) +
                     " patches but its grid says " + std::to_string(expected_patches);
             return false;
         }
-        const int patch_count = static_cast<int>(patches_in_buf);
+    }
+    return true;
+}
+
+bool encode_needed_images(const InferenceTask& task, mlxl::Qwen35MoeModel& model,
+                          std::size_t start, std::size_t end_limit,
+                          std::vector<ImageRows>& out, std::string& error) {
+    for (const PromptImage& img : task.images) {
+        const std::size_t img_end = img.pad_offset + static_cast<std::size_t>(img.tokens);
+        // Skip images completely inside the reused KV prefix or past the prefill window.
+        if (img_end <= start || img.pad_offset >= end_limit) {
+            continue;
+        }
+        const mlxl::VisionGrid grid{1, img.grid_h, img.grid_w};
+        const int patch_count = img.grid_h * img.grid_w;
         mx::array patches(img.patches.data(), {patch_count, img.patch_dim}, mx::float32);
         mx::array rows = model.vision().forward(patches, grid);
         mx::eval(rows);
@@ -1085,16 +1108,17 @@ GenResult MlxBackend::generate_impl(const InferenceTask& task, TokenSink& sink,
         return r;
     }
 
-    // --- images -------------------------------------------------------------
+    // --- images (validate + tag BEFORE reuse decision, encode AFTER reuse selects `start`)
     //
-    // Done BEFORE the reuse decision, because the tags are part of it: every image is the
-    // same repeated `<|image_pad|>` id, so two different pictures are an identical token
-    // run and an id-only comparison would hand back the previous one's KV.
+    // Tagging runs before plan_turn_reuse because every image is the same repeated
+    // `<|image_pad|>` id, so content hashes distinguish two different pictures in the
+    // ledger. Encoding runs after `start` is chosen so images already inside the reused
+    // KV prefix do not re-run the 27-layer vision tower every turn.
     std::vector<ContentTag> prompt_tags;
     std::vector<ImageRows> image_rows;
     if (!task.images.empty()) {
         std::string err;
-        if (!prepare_images(task, impl_->model, prompt_tags, image_rows, err)) {
+        if (!validate_and_tag_images(task, impl_->model, prompt_tags, err)) {
             r.error = "MlxBackend: " + err;
             return r;
         }
@@ -1173,13 +1197,23 @@ GenResult MlxBackend::generate_impl(const InferenceTask& task, TokenSink& sink,
             ledger_.truncate_to(impl_->ckpt.len);
             impl_->model.mtp_reset();
             start = impl_->ckpt.len;
+            r.reuse_mode = std::string(reuse_mode_str(ReuseMode::Restore));
         } else {
             reset_live_kv(impl_->model, ledger_, impl_->ckpt.cp, impl_->ckpt.len,
                           impl_->ckpt.valid, r);
             start = 0;
+            r.reuse_mode = std::string(reuse_mode_str(ReuseMode::Reset));
         }
     }
     r.prefill_reused_tokens = start;
+
+    if (!task.images.empty()) {
+        std::string err;
+        if (!encode_needed_images(task, impl_->model, start, prompt_n, image_rows, err)) {
+            r.error = "MlxBackend: " + err;
+            return r;
+        }
+    }
 
     const auto t0 = clock_.mono();
 
@@ -1356,7 +1390,8 @@ GenResult MlxBackend::warm_stable_prefix_impl(const InferenceTask& task,
     std::vector<ImageRows> image_rows;
     if (!task.images.empty()) {
         std::string err;
-        if (!prepare_images(task, impl_->model, prompt_tags, image_rows, err)) {
+        if (!validate_and_tag_images(task, impl_->model, prompt_tags, err) ||
+            !encode_needed_images(task, impl_->model, 0, end, image_rows, err)) {
             r.error = "MlxBackend: " + err;
             return r;
         }

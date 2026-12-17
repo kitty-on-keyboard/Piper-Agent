@@ -1,6 +1,7 @@
 #include "src/pcc/store.hpp"
 
 #include <chrono>
+#include <unordered_set>
 #include <utility>
 
 namespace lmp::pcc {
@@ -98,30 +99,47 @@ std::vector<Item> read_all(Stmt& stmt) {
     return items;
 }
 
-// FTS5 treats bare input as a query language: unbalanced quotes are a syntax error, and
-// NEAR/AND/OR/NOT are operators. A user asking about `NOT FOUND` would get a parse
-// failure at best and a silently inverted query at worst. Quoting every token turns the
-// whole input into a phrase-per-term conjunction, which is what a search box means.
-std::string escape_fts(std::string_view text) {
-    std::string out;
-    out.reserve(text.size() + (text.size() >> 2));
-    bool in_token = false;
+// Extract unique word tokens (capped to bound FTS5 query complexity) and join with
+// implicit AND (or explicit OR for fallback).
+std::vector<std::string> fts_tokens(std::string_view text) {
+    constexpr std::size_t kMaxFtsTokens = 32;
+    std::vector<std::string> tokens;
+    std::unordered_set<std::string> seen;
+    std::string cur;
+    auto flush = [&]() {
+        if (cur.empty() || tokens.size() >= kMaxFtsTokens) {
+            cur.clear();
+            return;
+        }
+        if (seen.insert(cur).second) {
+            tokens.push_back(cur);
+        }
+        cur.clear();
+    };
     for (const char c : text) {
-        const bool word = (static_cast<unsigned char>(c) > 127) || std::isalnum(c) != 0;
+        const auto uc = static_cast<unsigned char>(c);
+        const bool word = (uc > 127U) || std::isalnum(uc) != 0;
         if (!word) {
-            if (in_token) {
-                out += "\" ";
-                in_token = false;
+            flush();
+            if (tokens.size() >= kMaxFtsTokens) {
+                break;
             }
             continue;
         }
-        if (!in_token) {
-            out += '"';
-            in_token = true;
-        }
-        out += c;
+        cur.push_back(c);
     }
-    if (in_token) {
+    flush();
+    return tokens;
+}
+
+std::string build_fts_query(const std::vector<std::string>& tokens, bool use_or) {
+    std::string out;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) {
+            out += use_or ? " OR " : " ";
+        }
+        out += '"';
+        out += tokens[i];
         out += '"';
     }
     return out;
@@ -142,8 +160,21 @@ Store::Store(std::string path, LinkPolicy links)
     Cas::migrate(db_);
 }
 
+Store::Store(Store&& other) noexcept
+    : db_(std::move(other.db_)), cas_(db_), clock_(other.clock_) {}
+
+Store& Store::operator=(Store&& other) noexcept {
+    if (this != &other) {
+        db_ = std::move(other.db_);
+        cas_ = Cas(db_);
+        clock_ = other.clock_;
+    }
+    return *this;
+}
+
 std::int64_t Store::append(Record record) {
     const TimeUs recorded = now();
+    const TimeUs valid_from = record.valid_from == kNow ? recorded : record.valid_from;
     Stmt stmt(db_, "INSERT INTO item (session, kind, key, title, body, hash, valid_from, "
                    "valid_to, system_time, first_event, last_event) "
                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
@@ -153,7 +184,7 @@ std::int64_t Store::append(Record record) {
     stmt.bind(4, record.title);
     stmt.bind(5, record.body);
     stmt.bind(6, record.hash);
-    stmt.bind(7, resolve(record.valid_from));
+    stmt.bind(7, valid_from);
     stmt.bind(8, kOpenEnded);
     stmt.bind(9, recorded);
     stmt.bind(10, static_cast<std::int64_t>(record.first_event));
@@ -163,6 +194,9 @@ std::int64_t Store::append(Record record) {
 }
 
 std::int64_t Store::remember(Record record) {
+    if (record.key.empty()) {
+        throw SqlError("Store::remember requires a non-empty key");
+    }
     if (record.kind.empty()) {
         record.kind = kind::kFact;
     }
@@ -170,28 +204,32 @@ std::int64_t Store::remember(Record record) {
 
     // Re-deriving the same conclusion is the common case, not the exception, and every
     // identical revision costs a row, an index entry and an FTS posting forever.
-    Stmt open(db_, "SELECT id, body FROM item WHERE session = ? AND key = ? "
-                   "AND valid_to = ?");
-    open.bind(1, record.session);
-    open.bind(2, record.key);
-    open.bind(3, kOpenEnded);
     std::int64_t previous = 0;
-    if (open.step()) {
-        previous = open.column_int(0);
-        if (open.column_text(1) == record.body) {
-            txn.commit();
-            return previous;
+    {
+        Stmt open(db_, "SELECT id, body, hash FROM item WHERE session = ? AND key = ? "
+                       "AND valid_to = ? ORDER BY id DESC LIMIT 1");
+        open.bind(1, record.session);
+        open.bind(2, record.key);
+        open.bind(3, kOpenEnded);
+        if (open.step()) {
+            previous = open.column_int(0);
+            if (open.column_text(1) == record.body && open.column_text(2) == record.hash) {
+                txn.commit();
+                return previous;
+            }
         }
     }
 
     const TimeUs valid_from = resolve(record.valid_from);
     if (previous != 0) {
-        // Closed at exactly the instant its successor becomes valid. Half-open intervals
-        // ([from, to)) mean the two never both match a point-in-time query, so there is
-        // no instant at which a key appears to hold two values.
-        Stmt close(db_, "UPDATE item SET valid_to = ? WHERE id = ?");
+        // Closed at exactly the instant its successor becomes valid. Close every open
+        // row for (session, key) so legacy/imported duplicates cannot leave two current rows.
+        Stmt close(db_, "UPDATE item SET valid_to = ? WHERE session = ? AND key = ? "
+                        "AND valid_to = ?");
         close.bind(1, valid_from);
-        close.bind(2, previous);
+        close.bind(2, record.session);
+        close.bind(3, record.key);
+        close.bind(4, kOpenEnded);
         close.run();
     }
     record.valid_from = valid_from;
@@ -247,6 +285,10 @@ std::optional<Item> Store::current(std::string_view key, AsOf as_of,
     // THE bi-temporal predicate. Valid time is half-open; system time is "as we knew it
     // then", so a row recorded after the system instant is invisible -- which is what
     // makes a replay of an old decision see what the agent actually saw.
+    // Snapshot `now()` once so `valid_from <= t AND valid_to > t` evaluates at one instant.
+    const TimeUs snap = (as_of.valid == kNow || as_of.system == kNow) ? now() : 0;
+    const TimeUs valid_t = as_of.valid == kNow ? snap : as_of.valid;
+    const TimeUs system_t = as_of.system == kNow ? snap : as_of.system;
     Stmt stmt(db_, std::string("SELECT ") + kColumns +
                        " FROM item WHERE key = ? AND (? = '' OR session = ?) "
                        "AND valid_from <= ? AND valid_to > ? AND system_time <= ? "
@@ -254,9 +296,9 @@ std::optional<Item> Store::current(std::string_view key, AsOf as_of,
     stmt.bind(1, key);
     stmt.bind(2, session);
     stmt.bind(3, session);
-    stmt.bind(4, resolve(as_of.valid));
-    stmt.bind(5, resolve(as_of.valid));
-    stmt.bind(6, resolve(as_of.system));
+    stmt.bind(4, valid_t);
+    stmt.bind(5, valid_t);
+    stmt.bind(6, system_t);
     if (!stmt.step()) {
         return std::nullopt;
     }
@@ -275,6 +317,9 @@ std::vector<Item> Store::history(std::string_view key, std::string_view session)
 
 std::vector<Item> Store::by_kind(std::string_view kind_name, AsOf as_of,
                                  std::string_view session, int limit) const {
+    const TimeUs snap = (as_of.valid == kNow || as_of.system == kNow) ? now() : 0;
+    const TimeUs valid_t = as_of.valid == kNow ? snap : as_of.valid;
+    const TimeUs system_t = as_of.system == kNow ? snap : as_of.system;
     Stmt stmt(db_, std::string("SELECT ") + kColumns +
                        " FROM item WHERE kind = ? AND (? = '' OR session = ?) "
                        "AND valid_from <= ? AND valid_to > ? AND system_time <= ? "
@@ -282,9 +327,9 @@ std::vector<Item> Store::by_kind(std::string_view kind_name, AsOf as_of,
     stmt.bind(1, kind_name);
     stmt.bind(2, session);
     stmt.bind(3, session);
-    stmt.bind(4, resolve(as_of.valid));
-    stmt.bind(5, resolve(as_of.valid));
-    stmt.bind(6, resolve(as_of.system));
+    stmt.bind(4, valid_t);
+    stmt.bind(5, valid_t);
+    stmt.bind(6, system_t);
     stmt.bind(7, static_cast<std::int64_t>(limit > 0 ? limit : -1));
     return read_all(stmt);
 }
@@ -312,26 +357,36 @@ std::vector<Item> Store::events_between(std::uint64_t first, std::uint64_t last,
 
 std::vector<Item> Store::search(std::string_view text, AsOf as_of,
                                 std::string_view session, int limit) const {
-    const std::string match = escape_fts(text);
-    if (match.empty()) {
+    const std::vector<std::string> tokens = fts_tokens(text);
+    if (tokens.empty()) {
         return {};
     }
-    // bm25() weights the title above the body: a match on what something IS beats a
-    // passing mention inside it. Ranks ascend because FTS5 returns bm25 negated, so the
-    // most relevant row is the most negative one.
-    Stmt stmt(db_, std::string("SELECT ") + kColumns +
-                       " FROM item JOIN item_fts ON item_fts.rowid = item.id "
-                       "WHERE item_fts MATCH ? AND (? = '' OR session = ?) "
-                       "AND valid_from <= ? AND valid_to > ? AND system_time <= ? "
-                       "ORDER BY bm25(item_fts, 4.0, 1.0) ASC LIMIT ?");
-    stmt.bind(1, match);
-    stmt.bind(2, session);
-    stmt.bind(3, session);
-    stmt.bind(4, resolve(as_of.valid));
-    stmt.bind(5, resolve(as_of.valid));
-    stmt.bind(6, resolve(as_of.system));
-    stmt.bind(7, static_cast<std::int64_t>(limit > 0 ? limit : -1));
-    return read_all(stmt);
+    const TimeUs snap = (as_of.valid == kNow || as_of.system == kNow) ? now() : 0;
+    const TimeUs valid_t = as_of.valid == kNow ? snap : as_of.valid;
+    const TimeUs system_t = as_of.system == kNow ? snap : as_of.system;
+    const auto run_match = [&](const std::string& match) {
+        // bm25() weights the title above the body: a match on what something IS beats a
+        // passing mention inside it. Ranks ascend because FTS5 returns bm25 negated, so the
+        // most relevant row is the most negative one.
+        Stmt stmt(db_, std::string("SELECT ") + kColumns +
+                           " FROM item JOIN item_fts ON item_fts.rowid = item.id "
+                           "WHERE item_fts MATCH ? AND (? = '' OR session = ?) "
+                           "AND valid_from <= ? AND valid_to > ? AND system_time <= ? "
+                           "ORDER BY bm25(item_fts, 4.0, 1.0) ASC LIMIT ?");
+        stmt.bind(1, match);
+        stmt.bind(2, session);
+        stmt.bind(3, session);
+        stmt.bind(4, valid_t);
+        stmt.bind(5, valid_t);
+        stmt.bind(6, system_t);
+        stmt.bind(7, static_cast<std::int64_t>(limit > 0 ? limit : -1));
+        return read_all(stmt);
+    };
+    std::vector<Item> hits = run_match(build_fts_query(tokens, /*use_or=*/false));
+    if (hits.empty() && tokens.size() > 1) {
+        hits = run_match(build_fts_query(tokens, /*use_or=*/true));
+    }
+    return hits;
 }
 
 std::optional<std::string> Store::artifact_content(const Item& item) const {

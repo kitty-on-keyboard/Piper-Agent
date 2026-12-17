@@ -392,6 +392,14 @@ class Registry {
     void set_think_blocks_source(ThinkBlocksFn source);
     void set_think_blocks(std::vector<ThinkBlock> blocks);
 
+    // Optional task write scope: when populated by worker task packets or brief
+    // `DO NOT TOUCH:` lines, every file write/delete is checked against these lists
+    // before touching the workspace or edit sink. Empty vectors mean unrestricted
+    // (subject to WorkspaceFs containment and control-path protection).
+    void set_write_scope(std::vector<std::string> allowed_paths,
+                         std::vector<std::string> denied_paths);
+    [[nodiscard]] std::string write_scope_error(std::string_view rel_path) const;
+
     // True when `rel` securely names an existing, non-empty regular file.
     [[nodiscard]] bool would_overwrite_existing(const std::string& rel) const;
 
@@ -424,12 +432,16 @@ class Registry {
     // Records a successful read's content version so a later write_file/delete_file can
     // carry it without the model copying the digest. Keyed by absolute path.
     // Safe to call from parallel read workers: the map is locked.
-    void note_read_version(const std::string& abs_path, std::string_view bytes);
+    void note_read_version(const std::string& abs_path, std::string_view bytes,
+                           bool whole_file = true);
     void forget_read_version(const std::string& abs_path);
     // Resolves the version claim for an existing-file mutation: optional tool param wins,
-    // else the harness ledger from a prior read in this run. Empty means "no claim".
+    // else the harness ledger from a prior read in this run. When `require_whole_file` is
+    // true (whole-file overwrite via write_file), a partial read_slice does not satisfy
+    // the read-before-write guard unless the caller explicitly supplies expected_version.
     [[nodiscard]] std::string resolve_expected_version(
-        const std::string& abs_path, const std::vector<ToolParamValue>& params) const;
+        const std::string& abs_path, const std::vector<ToolParamValue>& params,
+        bool require_whole_file = false) const;
 
     // One whole-file read with line numbers and content version. Shared by read_file and
     // read_many so a batch cannot drift from the single-path tool.
@@ -464,8 +476,14 @@ class Registry {
     // again. Re-reads always return current content; duplicate collapse under context
     // pressure is the agent's job, never a pointer-only System Observation here.
     // Indirect so Registry stays movable.
+    struct ReadStamp {
+        std::string sha256;
+        bool whole_file = false;
+    };
     mutable std::unique_ptr<std::mutex> read_versions_mu_ = std::make_unique<std::mutex>();
-    std::map<std::string, std::string> read_versions_;
+    std::map<std::string, ReadStamp> read_versions_;
+    std::vector<std::string> allowed_write_paths_;
+    std::vector<std::string> denied_write_paths_;
 };
 
 // Declaration helpers, shared by the files that declare tools -- registry.cpp for the

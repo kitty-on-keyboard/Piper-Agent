@@ -31,23 +31,42 @@ class PiperWatch {
       this.load();
     };
     source.onerror = () => this.setConn(false);
+    const safeParse = (raw) => {
+      try {
+        return JSON.parse(raw);
+      } catch (_) {
+        return null;
+      }
+    };
     source.addEventListener('slice_changed', (event) => {
-      this.applySnapshot(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.applySnapshot(data);
     });
     source.addEventListener('task_updated', (event) => {
-      this.showTask(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.showTask(data);
     });
     source.addEventListener('result_updated', (event) => {
-      this.showResult(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.showResult(data);
     });
     source.addEventListener('live_event', (event) => {
-      this.handleLive(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.handleLive(data);
     });
     source.addEventListener('orch_event', (event) => {
-      this.handleOrch(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.handleOrch(data);
     });
     source.addEventListener('log_event', (event) => {
-      this.handleLog(JSON.parse(event.data));
+      const data = safeParse(event.data);
+      if (data) this.handleLog(data);
+    });
+    source.addEventListener('gate_requested', () => {
+      this.setStatus('ask');
+    });
+    source.addEventListener('wake_event', () => {
+      void this.load();
     });
   }
 
@@ -197,7 +216,7 @@ class PiperWatch {
   }
 
   tick() {
-    if (!this.startedAt) return;
+    if (!this.startedAt || !this.running) return;
     const secs = Math.floor((Date.now() - this.startedAt) / 1000);
     const m = Math.floor(secs / 60);
     const s = secs % 60;
