@@ -24,12 +24,14 @@ def rpc(proc, msg):
     return json.loads(line)
 
 
-def start(flag: str | None):
+def start(flag: str | None, extra_env: dict[str, str] | None = None):
     env = os.environ.copy()
     if flag is None:
         env.pop("LMP_WARM_LSP", None)
     else:
         env["LMP_WARM_LSP"] = flag
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "scripts" / "warm_lsp_mcp.py")],
         stdin=subprocess.PIPE,
@@ -96,8 +98,38 @@ def test_flag_off():
         proc.wait(timeout=5)
 
 
+def test_workspace_venv_refused_by_default():
+    # Workspace-local .piper/lsp-py must not be executed unless explicitly trusted.
+    saved_env = {k: os.environ.pop(k, None) for k in ("LMP_LSP_PY_VENV", "LMP_ALLOW_WORKSPACE_LSP_VENV")}
+    try:
+        site = warm_lsp_mcp.pyright_site()
+        ws_venv = (ROOT / ".piper" / "lsp-py").resolve()
+        if site is not None:
+            check(not site.is_relative_to(ws_venv), f"untrusted workspace venv was loaded by default: {site}")
+    finally:
+        for k, v in saved_env.items():
+            if v is not None:
+                os.environ[k] = v
+
+
 def test_stub_and_real():
-    proc = start("1")
+    extra = {}
+    ws_venv = ROOT / ".piper" / "lsp-py"
+    if ws_venv.is_dir() and not os.environ.get("LMP_LSP_PY_VENV"):
+        # Explicitly opt in to the repo's preinstalled test venv for live basedpyright check.
+        extra["LMP_LSP_PY_VENV"] = str(ws_venv)
+    # Without LMP_ALLOW_GODOT_LSP=1, GDScript LSP must refuse untrusted workspaces.
+    proc_no_gd = start("1", extra_env={**extra, "LMP_ALLOW_GODOT_LSP": "0", "LMP_TRUSTED_GODOT_ROOTS": ""})
+    try:
+        gd_denied = call(proc_no_gd, "lsp_diagnostics", {"path": "testdata/warm_lsp/gdscript/bad.gd"}, 2)
+        check(gd_denied.get("isError") is True, f"gdscript must refuse without opt-in: {gd_denied}")
+        check("LMP_ALLOW_GODOT_LSP" in text_of(gd_denied), text_of(gd_denied))
+    finally:
+        proc_no_gd.kill()
+        proc_no_gd.wait(timeout=5)
+
+    extra["LMP_ALLOW_GODOT_LSP"] = "1"
+    proc = start("1", extra_env=extra)
     try:
         swift = call(proc, "lsp_diagnostics", {"path": "testdata/warm_lsp/python/bad.py"}, 2)
         # real python first
@@ -205,6 +237,7 @@ def test_godot_defaults_to_godoer_fork():
 def main():
     test_path_inside()
     test_godot_defaults_to_godoer_fork()
+    test_workspace_venv_refused_by_default()
     test_flag_off()
     test_seatbelt_denies_outside_workspace()
     test_stub_and_real()

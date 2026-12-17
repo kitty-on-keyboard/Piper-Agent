@@ -188,11 +188,15 @@ async function confirmTrustedMcp(settings: RunSettings): Promise<boolean> {
 }
 
 /** Once-per-window acknowledgement (bound to SHA-256 of `.mcp.json`) before spawning
- *  servers from workspace `.mcp.json`. */
+ *  servers from workspace `.mcp.json`.
+ *
+ *  Eliminates cross-process TOCTOU by keeping `allow_workspace_mcp = false` and passing
+ *  the exact parsed, operator-approved server configs directly in `settings.mcp_servers`
+ *  (`trusted: false`), so the sidecar never independently re-reads `.mcp.json`. */
 async function confirmWorkspaceMcp(settings: RunSettings): Promise<boolean> {
+  settings.allow_workspace_mcp = false;
   const folders = vscode.workspace.workspaceFolders;
   if (!folders || folders.length === 0) {
-    settings.allow_workspace_mcp = false;
     return true;
   }
   const mcpUri = vscode.Uri.joinPath(folders[0].uri, ".mcp.json");
@@ -200,44 +204,95 @@ async function confirmWorkspaceMcp(settings: RunSettings): Promise<boolean> {
   try {
     raw = Buffer.from(await vscode.workspace.fs.readFile(mcpUri)).toString("utf8");
   } catch {
-    settings.allow_workspace_mcp = false;
     return true;
   }
-  let names: string[] = [];
+  const parseEntries = (
+    text: string
+  ): Array<{ name: string; command: string; args: string[]; env: string[] }> => {
+    const out: Array<{ name: string; command: string; args: string[]; env: string[] }> = [];
+    const parsed = JSON.parse(text) as {
+      mcpServers?: Record<string, { command?: unknown; args?: unknown; env?: unknown }>;
+    };
+    const servers = parsed?.mcpServers;
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+      return out;
+    }
+    for (const [name, cfg] of Object.entries(servers)) {
+      if (!name || !cfg || typeof cfg !== "object") continue;
+      if (typeof cfg.command !== "string" || cfg.command.length === 0) continue;
+      const args = Array.isArray(cfg.args)
+        ? cfg.args.filter((a): a is string => typeof a === "string")
+        : [];
+      const env: string[] = [];
+      if (Array.isArray(cfg.env)) {
+        for (const item of cfg.env) {
+          if (typeof item === "string" && item.includes("=")) env.push(item);
+        }
+      } else if (cfg.env && typeof cfg.env === "object") {
+        for (const [k, v] of Object.entries(cfg.env as Record<string, unknown>)) {
+          if (k && (typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
+            env.push(`${k}=${String(v)}`);
+          }
+        }
+      }
+      out.push({ name, command: cfg.command, args, env });
+    }
+    return out;
+  };
+
+  let entries: Array<{ name: string; command: string; args: string[]; env: string[] }> = [];
   try {
-    const parsed = JSON.parse(raw) as { mcpServers?: Record<string, { command?: string }> };
-    const servers = parsed.mcpServers ?? {};
-    names = Object.keys(servers);
+    entries = parseEntries(raw);
   } catch {
-    settings.allow_workspace_mcp = false;
     return true;
   }
-  if (names.length === 0) {
-    settings.allow_workspace_mcp = false;
+  if (entries.length === 0) {
     return true;
   }
+
+  const mergeApproved = (
+    approvedEntries: Array<{ name: string; command: string; args: string[]; env: string[] }>
+  ) => {
+    const existingNames = new Set(settings.mcp_servers.map((s) => s.name));
+    for (const e of approvedEntries) {
+      if (existingNames.has(e.name)) continue;
+      existingNames.add(e.name);
+      settings.mcp_servers.push({
+        name: e.name,
+        command: e.command,
+        args: e.args,
+        env: e.env,
+        trusted: false,
+      });
+    }
+  };
+
   const digest = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
   const prior = workspaceMcpDecisions.get(digest);
   if (prior !== undefined) {
-    settings.allow_workspace_mcp = prior;
+    if (prior) mergeApproved(entries);
     return true;
   }
-  const label = names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} (+${names.length - 3} more)`;
+
+  // Display EVERY valid entry including command, args, and env (never truncate past 6).
+  const detailLines = entries.map((e) => {
+    const cmdLine = [e.command, ...e.args].join(" ");
+    const envPart = e.env.length > 0 ? ` [env: ${e.env.join(", ")}]` : "";
+    return `• ${e.name}: ${cmdLine}${envPart}`;
+  });
   const choice = await vscode.window.showWarningMessage(
-    `This workspace's .mcp.json will start MCP server${names.length === 1 ? "" : "s"} ` +
-      `'${label}' when the run begins (before the model runs). That executes the commands ` +
-      `named in the file on your machine.`,
+    `This workspace's .mcp.json will start ${entries.length} MCP server${entries.length === 1 ? "" : "s"} ` +
+      `before the model runs, executing these commands on your machine:\n${detailLines.join("\n")}`,
     { modal: true },
     "Start workspace MCP servers",
     "Skip workspace .mcp.json"
   );
   if (choice === undefined) return false;
   if (choice === "Skip workspace .mcp.json") {
-    settings.allow_workspace_mcp = false;
     workspaceMcpDecisions.set(digest, false);
   } else {
-    settings.allow_workspace_mcp = true;
     workspaceMcpDecisions.set(digest, true);
+    mergeApproved(entries);
   }
   return true;
 }

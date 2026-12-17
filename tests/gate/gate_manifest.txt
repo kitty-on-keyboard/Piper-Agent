@@ -9,7 +9,7 @@
 # When you add a test: add its name below AND bump `count`. That is two edits, and it is
 # meant to be.
 
-count 64
+count 65
 test_agent_step
 test_arena
 test_assertions_enabled
@@ -44,6 +44,7 @@ test_mcp_stdio
 test_mini_vocab
 test_model_bounds
 test_mtp_proposer
+test_ngram_store
 test_parallel_calls
 test_parsephony_lookup
 test_pcc_cas
@@ -79,4 +80,4 @@ test_worker
 # must never run in parallel: concurrent large model loads exhaust unified memory and take
 # the machine down. Zero until phase 3 lands the MLX backend; the day it does, this pin
 # fails and someone has to state the new number rather than discover it later.
-realmodel_count 10
+realmodel_count 11

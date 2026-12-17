@@ -4,6 +4,7 @@
 #if LMP_HAVE_MLX
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,7 +30,9 @@ namespace mx = mlx::core;
 // kernel, which widens every input to float on load, so the promotion neither reaches
 // the residual stream nor costs bandwidth worth measuring.
 inline mx::array softplus(const mx::array& x) {
-    return mx::log(mx::add(mx::array(1.0f), mx::exp(x)));
+    // logaddexp(0, x) avoids exp(x) -> +inf overflow when x > 88.72f while preserving
+    // float32 promotion from mx::array(0.0f).
+    return mx::logaddexp(mx::array(0.0f), x);
 }
 
 // Compiled, matching mlx-lm, which runs this whole chain as one fused kernel (it shows
@@ -49,8 +52,7 @@ inline mx::array softplus(const mx::array& x) {
 // softplus above).
 inline mx::array compute_g(const mx::array& a_log, const mx::array& a, const mx::array& dt_bias) {
     static const auto f = mx::compile(+[](const std::vector<mx::array>& in) {
-        const mx::array sp =
-            mx::log(mx::add(mx::array(1.0f), mx::exp(mx::add(in[1], in[2]))));
+        const mx::array sp = mx::logaddexp(mx::array(0.0f), mx::add(in[1], in[2]));
         return std::vector<mx::array>{
             mx::exp(mx::multiply(mx::multiply(mx::array(-1.0f), mx::exp(in[0])), sp))};
     });
@@ -97,6 +99,9 @@ inline std::pair<mx::array, mx::array> gated_delta_update_ops(const mx::array& q
     // so all per-timestep tensors line up with the [B, Hv, Dv, Dk] state.
     mx::array qr = q;
     mx::array kr = k;
+    if (Hk <= 0 || Hv <= 0 || Hv < Hk || (Hv % Hk) != 0) {
+        throw std::invalid_argument("gated_delta: invalid head counts (Hv must be a positive multiple of Hk)");
+    }
     if (Hv != Hk) {
         const int repeat_factor = Hv / Hk;
         qr = mx::repeat(q, repeat_factor, 2);
@@ -258,9 +263,13 @@ inline std::pair<mx::array, mx::array> gated_delta_update(const mx::array& q,
                                                           const mx::array& dt_bias,
                                                           std::optional<mx::array> state) {
     const int B = static_cast<int>(q.shape()[0]);
+    const int Hk = static_cast<int>(k.shape()[2]);
     const int Hv = static_cast<int>(v.shape()[2]);
     const int Dv = static_cast<int>(v.shape()[3]);
     const int Dk = static_cast<int>(k.shape()[3]);
+    if (Hk <= 0 || Hv <= 0 || Hv < Hk || (Hv % Hk) != 0) {
+        throw std::invalid_argument("gated_delta: invalid head counts (Hv must be a positive multiple of Hk)");
+    }
 
     mx::array beta = mx::sigmoid(b);
     mx::array g = compute_g(a_log, a, dt_bias);

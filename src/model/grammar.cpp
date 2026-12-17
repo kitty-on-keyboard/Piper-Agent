@@ -31,6 +31,7 @@ void TurnGrammar::reset() {
     text_.clear();
     calls_.clear();
     tool_tokens_ = 0;
+    mark_ = {};
     if (tools_.empty()) {
         guard_.reset();
         return;
@@ -79,14 +80,28 @@ bool TurnGrammar::is_structural(TokenId id) const noexcept {
     return id == s.im_start || id == s.im_end || id == s.tool_call_open ||
            id == s.tool_call_close || id == s.tool_response_open ||
            id == s.tool_response_close || id == s.think_open || id == s.think_close ||
-           id == s.endoftext;
+           id == s.endoftext ||
+           (s.vision_start != kInvalidToken && id == s.vision_start) ||
+           (s.vision_end != kInvalidToken && id == s.vision_end) ||
+           (s.image_pad != kInvalidToken && id == s.image_pad);
 }
 
 std::vector<TokenId> TurnGrammar::structural_ids() const {
     const SpecialIds& s = tok_.specials();
-    return {s.im_start,          s.im_end,     s.tool_call_open,      s.tool_call_close,
-            s.tool_response_open, s.think_open, s.tool_response_close, s.think_close,
-            s.endoftext};
+    std::vector<TokenId> out{
+        s.im_start,          s.im_end,     s.tool_call_open,      s.tool_call_close,
+        s.tool_response_open, s.think_open, s.tool_response_close, s.think_close,
+        s.endoftext};
+    if (s.vision_start != kInvalidToken) {
+        out.push_back(s.vision_start);
+    }
+    if (s.vision_end != kInvalidToken) {
+        out.push_back(s.vision_end);
+    }
+    if (s.image_pad != kInvalidToken) {
+        out.push_back(s.image_pad);
+    }
+    return out;
 }
 
 Advance TurnGrammar::advance_think(TokenId id) {

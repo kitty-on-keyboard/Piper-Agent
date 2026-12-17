@@ -1,10 +1,15 @@
 #include "src/surface/context_journal.hpp"
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <utility>
 #include <vector>
 
+#include "src/platform/event_log.hpp"
 #include "src/platform/fs.hpp"
 
 namespace lmp::surface {
@@ -72,24 +77,52 @@ void try_append(pcc::Store& store, pcc::Record rec) {
 // them simply do nothing. Failing to write an ignore rule is never a reason to fail a run.
 bool ensure_git_excludes_store(const std::string& workspace_root) {
     const std::string git_dir = workspace_root + "/.git";
+    // Refuse symlinked .git so an untrusted repo cannot redirect exclude writes outside
+    // the workspace.
     struct ::stat st {};
-    if (::stat(git_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (::lstat(git_dir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
         return false;
     }
-    const std::string info_dir = git_dir + "/info";
-    // EEXIST is the expected case and is not an error; any other failure falls through to
-    // the write, which will fail on its own and be ignored.
-    (void)::mkdir(info_dir.c_str(), 0755);
+    const int git_fd = ::open(git_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (git_fd < 0) {
+        return false;
+    }
+    (void)::mkdirat(git_fd, "info", 0755);
+    struct ::stat info_st {};
+    if (::fstatat(git_fd, "info", &info_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        S_ISLNK(info_st.st_mode) || !S_ISDIR(info_st.st_mode)) {
+        ::close(git_fd);
+        return false;
+    }
+    const int info_fd =
+        ::openat(git_fd, "info", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    ::close(git_fd);
+    if (info_fd < 0) {
+        return false;
+    }
 
-    const std::string exclude_path = info_dir + "/exclude";
-    const platform::FileContents current =
-        platform::read_file_whole(exclude_path, 1U << 20);
-    std::string body = current.ok() ? current.bytes : std::string();
+    std::string body;
+    struct ::stat ex_st {};
+    if (::fstatat(info_fd, "exclude", &ex_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(ex_st.st_mode) || !S_ISREG(ex_st.st_mode)) {
+            ::close(info_fd);
+            return false;
+        }
+        const int rfd =
+            ::openat(info_fd, "exclude", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (rfd >= 0) {
+            constexpr std::size_t kMaxExclude = 1U << 20;
+            char buf[4096];
+            while (body.size() < kMaxExclude) {
+                const ssize_t n = ::read(rfd, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                body.append(buf, static_cast<std::size_t>(n));
+            }
+            ::close(rfd);
+        }
+    }
 
-    // Per PATTERN rather than per block. This runs once a mission, so an unconditional
-    // append would grow the file every time the user starts a task; and checking each
-    // pattern separately means a later version that adds one can add just that one to a
-    // repository an earlier version already wrote to.
     std::vector<std::string> missing;
     for (const char* pattern : kGitExcludePatterns) {
         if (body.find(pattern) == std::string::npos) {
@@ -97,6 +130,7 @@ bool ensure_git_excludes_store(const std::string& workspace_root) {
         }
     }
     if (missing.empty()) {
+        ::close(info_fd);
         return false;
     }
     if (!body.empty() && body.back() != '\n') {
@@ -109,7 +143,38 @@ bool ensure_git_excludes_store(const std::string& workspace_root) {
         body += pattern;
         body += "\n";
     }
-    return platform::write_file_atomic(exclude_path, body).ok();
+
+    const std::string tmp_name = ".exclude.lmp-tmp." + std::to_string(static_cast<long>(::getpid()));
+    (void)::unlinkat(info_fd, tmp_name.c_str(), 0);
+    const int wfd = ::openat(info_fd, tmp_name.c_str(),
+                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (wfd < 0) {
+        ::close(info_fd);
+        return false;
+    }
+    std::size_t off = 0;
+    bool ok = true;
+    while (off < body.size()) {
+        const ssize_t n = ::write(wfd, body.data() + off, body.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    if (ok) {
+        (void)::fsync(wfd);
+    }
+    ::close(wfd);
+    if (ok) {
+        ok = ::renameat(info_fd, tmp_name.c_str(), info_fd, "exclude") == 0;
+    }
+    if (!ok) {
+        (void)::unlinkat(info_fd, tmp_name.c_str(), 0);
+    }
+    ::close(info_fd);
+    return ok;
 }
 
 } // namespace
@@ -169,7 +234,7 @@ ContextJournal::Result ContextJournal::open(const std::string& workspace_root,
         rec.session = session;
         rec.kind = pcc::kind::kTurn;
         rec.title = turn.tool_name;
-        rec.body = std::move(body);
+        rec.body = platform::redact_secrets(body);
         // rehydrate() keys on this range, and it is what makes the "events 40-91"
         // pointer in a compacted summary resolvable.
         rec.first_event = turn.first_event_seq;
@@ -195,7 +260,7 @@ ContextJournal::Result ContextJournal::open(const std::string& workspace_root,
         rec.session = session;
         rec.kind = pcc::kind::kSpan;
         rec.title = "compacted span " + std::to_string(span_index + 1);
-        rec.body = std::string(summary);
+        rec.body = platform::redact_secrets(summary);
         // The range the span itself prints, so events_between() reaches the turns it was
         // made from through exactly the numbers the model reads in the prompt.
         rec.first_event = dropped.front().first_event_seq;
@@ -215,7 +280,7 @@ ContextJournal::Result ContextJournal::open(const std::string& workspace_root,
     // The shared constant, because recall() recognises this row too -- it suppresses the
     // LIVE session's mission, which is already T0 of the prompt. Two literals would drift.
     mission.title = pcc::title::kMission;
-    mission.body = "you were told: " + ctx.mission();
+    mission.body = "you were told: " + platform::redact_secrets(ctx.mission());
     // Event range left at 0, which events_between() excludes explicitly (`first_event >
     // 0`). The mission predates every logged event, so a rehydrate of an early range
     // must not pick it up as though it were a turn inside that range. Search still finds

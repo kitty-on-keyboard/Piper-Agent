@@ -106,13 +106,24 @@ TEST(checkpoint_classification_and_model_scanning) {
     const fs::path dense = dir.path / "Qwen3.8-27B-MLX-4bit";
     const fs::path mtp = dir.path / "Qwen3.8-27B-MTP-4bit";
     const fs::path moe = dir.path / "Qwen3.6-35B-A3B-MLX-4bit";
+    const fs::path q4_inline = dir.path / "Qwen4-35B-A3B-oQ4e-mtp";
+    const fs::path q4_plain = dir.path / "Qwen4-35B-A3B-4bit";
     write_text(dense / "config.json", R"({"text_config":{"model_type":"qwen3_5_text"}})");
     write_text(dense / "model.safetensors", "abcd");
     write_text(mtp / "config.json", R"({"model_type":"qwen3_5_mtp","block_size":4})");
     write_text(moe / "config.json", R"({"model_type":"qwen3_5_moe"})");
+    write_text(q4_inline / "config.json",
+               R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","mtp_num_hidden_layers":1}})");
+    write_text(q4_inline / "model.safetensors.index.json",
+               R"({"weight_map":{"mtp.fc_embedding.weight":"s1.safetensors"}})");
+    write_text(q4_plain / "config.json",
+               R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","mtp_num_hidden_layers":1}})");
+    write_text(q4_plain / "model.safetensors.index.json",
+               R"({"weight_map":{"model.embed_tokens.weight":"s1.safetensors"}})");
 
     CHECK_EQ(std::string(lmp::app::to_string(lmp::app::classify_checkpoint(dense))), "dense");
     CHECK_EQ(std::string(lmp::app::to_string(lmp::app::classify_checkpoint(moe))), "moe");
+    CHECK_EQ(std::string(lmp::app::to_string(lmp::app::classify_checkpoint(q4_inline))), "moe");
     CHECK_EQ(std::string(lmp::app::to_string(lmp::app::classify_checkpoint(mtp))), "mtp");
     CHECK_EQ(std::string(lmp::app::to_string(lmp::app::classify_checkpoint(dir.path / "nope"))),
              "unknown");
@@ -121,7 +132,19 @@ TEST(checkpoint_classification_and_model_scanning) {
 
     const json scanned = json::parse(lmp::app::scan_models_json({dir.path}));
     REQUIRE(scanned.contains("models") && scanned["models"].is_array());
-    CHECK_EQ(scanned["models"].size(), static_cast<std::size_t>(2));
+    CHECK_EQ(scanned["models"].size(), static_cast<std::size_t>(4));
+    bool saw_inline = false;
+    bool saw_plain = false;
+    for (const auto& entry : scanned["models"]) {
+        if (entry.value("name", "") == "Qwen4-35B-A3B-oQ4e-mtp") {
+            CHECK(entry.value("has_inline_mtp", false));
+            saw_inline = true;
+        } else if (entry.value("name", "") == "Qwen4-35B-A3B-4bit") {
+            CHECK(!entry.value("has_inline_mtp", true));
+            saw_plain = true;
+        }
+    }
+    CHECK(saw_inline && saw_plain);
 }
 
 TEST(workspace_inspection_and_containment) {
@@ -175,4 +198,24 @@ TEST(escape_js_string_arg_escapes_line_separators) {
     CHECK(escaped.find("\\u2028") != std::string::npos);
     CHECK(escaped.find("\\u2029") != std::string::npos);
     CHECK(escaped.find('\n') == std::string::npos);
+}
+
+TEST(save_settings_refuses_symlink_and_preview_handles_invalid_utf8) {
+    TempDir dir("hardening");
+    const fs::path target = dir.path / "target.txt";
+    write_text(target, "keep");
+    const fs::path sym = dir.path / "settings.json";
+    std::error_code ec;
+    fs::create_symlink(target, sym, ec);
+    if (fs::is_symlink(sym, ec)) {
+        std::string err;
+        CHECK(!lmp::app::save_settings_json(sym, R"({"mode":"agent"})", err));
+        CHECK(!err.empty());
+    }
+
+    TempDir ws("utf8");
+    write_text(ws.path / "latin1.txt", "caf\xE9\n");
+    const json preview = json::parse(lmp::app::read_file_preview_json(ws.path, "latin1.txt", 1024));
+    CHECK(preview.value("ok", false));
+    CHECK(!preview.value("content", "").empty());
 }

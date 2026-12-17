@@ -144,6 +144,11 @@ class Store {
     // the tests use.
     explicit Store(std::string path,
                    LinkPolicy links = LinkPolicy::Follow);
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+    Store(Store&& other) noexcept;
+    Store& operator=(Store&& other) noexcept;
+    ~Store() = default;
 
     // --- writing ------------------------------------------------------------
 

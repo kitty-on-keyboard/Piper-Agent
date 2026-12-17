@@ -274,4 +274,33 @@ TEST(open_file_readonly_rejects_fifo_without_blocking) {
     const OpenedFile opened = workspace.open_file_readonly("pipe.fifo");
     CHECK(!opened.ok());
     CHECK(opened.status == FsStatus::InvalidPath);
+    const FileContents fc = workspace.read_file_whole("pipe.fifo", 4096);
+    CHECK(!fc.ok());
+    CHECK(fc.status == FsStatus::IoError || fc.status == FsStatus::InvalidPath);
+}
+
+TEST(workspace_blocks_control_path_writes_case_insensitively) {
+    const std::string root = temp_dir();
+    REQUIRE(!root.empty());
+    WorkspaceFs workspace(root);
+    REQUIRE(workspace.valid());
+
+    for (const char* p : {".git/hooks/pre-commit", ".GIT/config", "sub/.git/config",
+                          ".piper/orch_webhook", ".PIPER/active.json", ".mcp.json",
+                          ".MCP.JSON", ".agents/skills/x/SKILL.md", ".cursor/rules/a.mdc",
+                          ".claude/settings.json"}) {
+        const WriteResult wr = workspace.write_file_atomic(p, "evil", true);
+        CHECK(!wr.ok());
+        CHECK(wr.status == FsStatus::PermissionDenied);
+    }
+
+    // Host policy explicitly permits .piper writes (e.g. attachments).
+    WorkspaceFs host_fs(root, ControlPathPolicy::AllowHost);
+    REQUIRE(host_fs.valid());
+    const WriteResult ok_host = host_fs.write_file_atomic(".piper/attachments/test.txt", "ok", true);
+    CHECK(ok_host.ok());
+
+    // Normal source files remain writable under default Protect policy.
+    const WriteResult ok_src = workspace.write_file_atomic("src/main.cpp", "int main(){}\n", true);
+    CHECK(ok_src.ok());
 }

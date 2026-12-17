@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -88,10 +89,34 @@ namespace {
                 cur.push_back(cmd[++i]);
                 continue;
             }
+            // Extract command substitutions $(...) and `...` inside double quotes too so
+            // `echo "$(python3 -c ...)"` is inspected as its own segment.
+            if (quote == '"' && c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') {
+                std::size_t depth = 1;
+                std::size_t j = i + 2;
+                while (j < cmd.size() && depth > 0) {
+                    if (cmd[j] == '(') ++depth;
+                    else if (cmd[j] == ')') --depth;
+                    ++j;
+                }
+                if (depth == 0 && j > i + 3) {
+                    const std::vector<std::string> sub =
+                        split_segments(cmd.substr(i + 2, j - i - 3));
+                    segs.insert(segs.end(), sub.begin(), sub.end());
+                }
+                cur.append(cmd.data() + i, j - i);
+                i = j - 1;
+                continue;
+            }
             if (c == quote) {
                 quote = '\0';
             }
             cur.push_back(c);
+            continue;
+        }
+        if (c == '\\' && i + 1 < cmd.size()) {
+            cur.push_back(c);
+            cur.push_back(cmd[++i]);
             continue;
         }
         if (c == '\'' || c == '"') {
@@ -99,7 +124,16 @@ namespace {
             cur.push_back(c);
             continue;
         }
-        if (c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r') {
+        if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') {
+            if (!cur.empty()) {
+                segs.push_back(std::move(cur));
+                cur.clear();
+            }
+            ++i; // skip '('; inner body splits as its own segment(s)
+            continue;
+        }
+        if (c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r' ||
+            c == '(' || c == ')' || c == '{' || c == '}' || c == '`') {
             if (!cur.empty()) {
                 segs.push_back(std::move(cur));
                 cur.clear();
@@ -131,6 +165,11 @@ namespace {
                 continue;
             }
             cur.push_back(c);
+            continue;
+        }
+        if (c == '\\' && i + 1 < seg.size()) {
+            cur.push_back(seg[++i]);
+            in_word = true;
             continue;
         }
         if (c == '\'' || c == '"') {
@@ -422,22 +461,166 @@ bool forces_escalation(const tools::RiskHint& hint) noexcept {
            hint.status == blast_radius::ParseStatus::Unparseable;
 }
 
-bool opaque_script_command(const std::string& command) noexcept {
-    if (command.empty()) {
+[[nodiscard]] bool is_versioned_prefix(std::string_view w, std::string_view prefix) noexcept {
+    if (w == prefix) return true;
+    if (w.size() <= prefix.size() || w.rfind(prefix, 0) != 0) return false;
+    const char next = w[prefix.size()];
+    return (next >= '0' && next <= '9') || next == '.';
+}
+
+[[nodiscard]] bool is_inline_eval_interpreter(std::string_view w) noexcept {
+    return is_versioned_prefix(w, "python") || is_versioned_prefix(w, "ruby") ||
+           is_versioned_prefix(w, "perl") || is_versioned_prefix(w, "node") ||
+           is_versioned_prefix(w, "php") || is_versioned_prefix(w, "lua") ||
+           w == "osascript";
+}
+
+[[nodiscard]] bool is_shell_binary(std::string_view w) noexcept {
+    return w == "sh" || w == "bash" || w == "zsh" || w == "ksh" || w == "dash";
+}
+
+[[nodiscard]] bool short_flag_contains(std::string_view arg, char needle) noexcept {
+    return arg.size() >= 2 && arg[0] == '-' && arg[1] != '-' &&
+           arg.find(needle, 1) != std::string_view::npos;
+}
+
+[[nodiscard]] bool opaque_script_command_depth(std::string_view command, int depth) noexcept {
+    if (command.empty() || depth <= 0) {
         return false;
     }
     if (!referenced_script_paths(command).empty()) {
         return true;
     }
-    // source / . / eval -- body is never in our digest list above when operand-less,
-    // but the shape is still opaque.
-    std::string_view s = command;
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
-        s.remove_prefix(1);
+    // Scan every segment (including subshells, command substitutions, and transparent
+    // launchers) for opaque verbs (`source`, `.`, `eval`), `env -S`, `git -c`, dangerous
+    // `awk` actions, inline non-shell interpreter evaluation (`python3.12 -uc`, `node -p`,
+    // `perl -pe`, `ruby -e`, `osascript -e`, or reading a script from stdin `-`), or
+    // nested shell `-c`/`-ec`/`-xc` bodies containing any of the above.
+    for (const std::string& seg : split_segments(command)) {
+        const std::vector<std::string> raw = tokenize_segment(seg);
+        std::size_t at = 0;
+        while (at < raw.size()) {
+            const std::string& w = raw[at];
+            if (w == "!" || w == "do" || w == "then" || w == "else" || w == "elif") {
+                ++at;
+                continue;
+            }
+            if (!w.empty() && w.front() != '-' && w.find('=') != std::string::npos) {
+                ++at;
+                continue;
+            }
+            const std::string_view base = basename_of(w);
+            if (base == "env" || base == "nice" || base == "nohup" || base == "time" ||
+                base == "command" || base == "exec" || base == "builtin" ||
+                base == "stdbuf" || base == "timeout" || base == "arch") {
+                ++at;
+                while (at < raw.size() && !raw[at].empty()) {
+                    const std::string& fl = raw[at];
+                    if (base == "env" &&
+                        (fl == "-S" || fl == "--split-string" ||
+                         fl.rfind("-S", 0) == 0 || fl.rfind("--split-string=", 0) == 0)) {
+                        return true;
+                    }
+                    if (fl.front() == '-') {
+                        ++at;
+                        if ((fl == "-u" || fl == "-C" || fl == "-n" || fl == "-o" ||
+                             fl == "-f" || fl == "-i" || fl == "-e" || fl == "-k" ||
+                             fl == "-s" || fl == "-arch") && at < raw.size()) {
+                            ++at;
+                        }
+                        continue;
+                    }
+                    if (base == "env" && fl.find('=') != std::string::npos) {
+                        ++at;
+                        continue;
+                    }
+                    if (base == "timeout" && !fl.empty() &&
+                        std::isdigit(static_cast<unsigned char>(fl[0])) != 0) {
+                        ++at;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (at >= raw.size()) {
+            continue;
+        }
+        const std::string_view head = raw[at];
+        if (head == "source" || head == "." || head == "eval") {
+            return true;
+        }
+        const std::string_view base = basename_of(head);
+        if (base == "git") {
+            for (std::size_t i = at + 1; i < raw.size(); ++i) {
+                const std::string& arg = raw[i];
+                if (arg.empty() || arg[0] != '-') {
+                    break; // subcommand reached
+                }
+                if (arg == "-c" || arg == "--config-env" || arg == "--exec-path" ||
+                    arg.rfind("-c", 0) == 0 || arg.rfind("--config-env=", 0) == 0 ||
+                    arg.rfind("--exec-path=", 0) == 0) {
+                    return true;
+                }
+                if ((arg == "-C" || arg == "--git-dir" || arg == "--work-tree" ||
+                     arg == "--namespace" || arg == "--super-prefix") && i + 1 < raw.size()) {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (base == "awk" || base == "gawk" || base == "mawk") {
+            for (std::size_t i = at + 1; i < raw.size(); ++i) {
+                const std::string& arg = raw[i];
+                if (arg == "-f" || arg.rfind("-f", 0) == 0 ||
+                    arg.find("system") != std::string::npos ||
+                    arg.find("getline") != std::string::npos ||
+                    arg.find('|') != std::string::npos ||
+                    arg.find('>') != std::string::npos) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if (is_shell_binary(base)) {
+            for (std::size_t i = at + 1; i < raw.size(); ++i) {
+                const std::string& arg = raw[i];
+                if ((arg == "-c" || short_flag_contains(arg, 'c')) && i + 1 < raw.size()) {
+                    if (opaque_script_command_depth(raw[i + 1], depth - 1)) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if (is_inline_eval_interpreter(base)) {
+            // Scan all args up to `--` without breaking on unlisted long flags (e.g.
+            // `python3 --check-hash-based-pycs never -c ...`), catching attached/bundled
+            // `-c`/`-e`/`-E`/`-p`/`--eval`/`--print` and stdin `-`.
+            for (std::size_t i = at + 1; i < raw.size(); ++i) {
+                const std::string& arg = raw[i];
+                if (arg == "--") {
+                    break;
+                }
+                if (arg == "-c" || arg == "-e" || arg == "-E" || arg == "-p" ||
+                    arg == "--eval" || arg == "--print" || arg == "-" ||
+                    arg.rfind("-c", 0) == 0 || arg.rfind("-e", 0) == 0 ||
+                    arg.rfind("-E", 0) == 0 ||
+                    short_flag_contains(arg, 'c') || short_flag_contains(arg, 'e') ||
+                    short_flag_contains(arg, 'E') || short_flag_contains(arg, 'p')) {
+                    return true;
+                }
+            }
+        }
     }
-    const auto sp = s.find_first_of(" \t");
-    const std::string_view verb = sp == std::string_view::npos ? s : s.substr(0, sp);
-    return verb == "source" || verb == "." || verb == "eval";
+    return false;
+}
+
+bool opaque_script_command(const std::string& command) noexcept {
+    return opaque_script_command_depth(command, 4);
 }
 
 bool allowlist_may_auto_approve(const tools::RiskHint& hint) noexcept {
@@ -445,7 +628,9 @@ bool allowlist_may_auto_approve(const tools::RiskHint& hint) noexcept {
 }
 
 // What the command gate actually forces after auto_approve_exec. Narrower than
-// forces_escalation() for Partial: toolchain Partial is not an opaque script.
+// forces_escalation() for Partial: toolchain Partial is not an opaque script, whereas
+// opaque script shapes (including inline non-shell interpreter evals) always escalate
+// regardless of whether blast_radius marked them Parsed or PartiallyParsed.
 [[nodiscard]] bool command_forces_escalation(const std::string& command,
                                              const tools::RiskHint& hint) noexcept {
     if (is_irreversible(hint)) {
@@ -454,8 +639,7 @@ bool allowlist_may_auto_approve(const tools::RiskHint& hint) noexcept {
     if (hint.status == blast_radius::ParseStatus::Unparseable) {
         return true;
     }
-    if (hint.status == blast_radius::ParseStatus::PartiallyParsed &&
-        opaque_script_command(command)) {
+    if (opaque_script_command(command)) {
         return true;
     }
     return false;
@@ -555,6 +739,126 @@ Approval route_approval(const tools::RiskHint& hint, const HitlThresholds& t) {
 }
 
 
+namespace {
+
+std::string summarize_patch_ops(std::string_view patch) {
+    std::string out;
+    std::size_t pos = 0;
+    int ops = 0;
+    while (pos < patch.size()) {
+        const std::size_t nl = patch.find('\n', pos);
+        std::string_view line =
+            (nl == std::string_view::npos) ? patch.substr(pos) : patch.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.rfind("*** Add File:", 0) == 0 || line.rfind("*** Update File:", 0) == 0 ||
+            line.rfind("*** Delete File:", 0) == 0 || line.rfind("*** Move to:", 0) == 0) {
+            if (!out.empty()) {
+                out += "; ";
+            }
+            out += std::string(line.substr(4));
+            ++ops;
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (ops == 0) {
+        return std::string(patch.size() > 120 ? patch.substr(0, 120) : patch) +
+               (patch.size() > 120 ? "..." : "");
+    }
+    return out;
+}
+
+bool patch_has_delete(std::string_view patch) {
+    std::size_t pos = 0;
+    while (pos < patch.size()) {
+        const std::size_t nl = patch.find('\n', pos);
+        std::string_view line =
+            (nl == std::string_view::npos) ? patch.substr(pos) : patch.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.rfind("*** Delete File:", 0) == 0) {
+            return true;
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return false;
+}
+
+bool patch_empties_existing_file(std::string_view patch,
+                                 const std::set<std::string>& run_wrote,
+                                 const tools::Registry& registry) {
+    // Detect `*** Update File: <path>` sections that only remove lines (`-`) and add no
+    // non-empty content (`+`), covering the full existing file content of a file not
+    // created/written by this run.
+    std::size_t pos = 0;
+    std::string cur_file;
+    bool in_update = false;
+    std::size_t removed_bytes = 0;
+    bool saw_addition = false;
+
+    auto flush_section = [&]() -> bool {
+        if (!in_update || cur_file.empty() || saw_addition || removed_bytes == 0) {
+            return false;
+        }
+        const std::string norm = platform::lexically_normal(cur_file);
+        if (run_wrote.find(norm) != run_wrote.end()) {
+            return false;
+        }
+        const platform::FileContents cur =
+            registry.filesystem().read_file_whole(norm, 1U << 20);
+        return cur.ok() && !cur.bytes.empty() && removed_bytes * 10 >= cur.bytes.size() * 9;
+    };
+
+    while (pos < patch.size()) {
+        const std::size_t nl = patch.find('\n', pos);
+        std::string_view line =
+            (nl == std::string_view::npos) ? patch.substr(pos) : patch.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.rfind("*** ", 0) == 0) {
+            if (flush_section()) {
+                return true;
+            }
+            in_update = false;
+            cur_file.clear();
+            removed_bytes = 0;
+            saw_addition = false;
+            if (line.rfind("*** Update File:", 0) == 0) {
+                std::string_view p = line.substr(16);
+                while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) {
+                    p.remove_prefix(1);
+                }
+                cur_file.assign(p);
+                in_update = true;
+            }
+        } else if (in_update && !line.empty()) {
+            if (line.front() == '+' && line.rfind("+++", 0) != 0) {
+                if (line.size() > 1) {
+                    saw_addition = true;
+                }
+            } else if (line.front() == '-' && line.rfind("---", 0) != 0) {
+                removed_bytes += line.size(); // includes ~newline count
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return flush_section();
+}
+
+} // namespace
+
 std::string preview_of(const std::string& tool,
                        const std::vector<tools::ToolParamValue>& params) {
     std::string s = tool + "(";
@@ -564,7 +868,12 @@ std::string preview_of(const std::string& tool,
             s += ", ";
         }
         first = false;
-        s += p.name + "=" + (p.value.size() > 120 ? p.value.substr(0, 120) + "..." : p.value);
+        if (tool == "apply_patch" && p.name == "patch") {
+            s += "patch=[" + summarize_patch_ops(p.value) + "]";
+        } else {
+            s += p.name + "=" +
+                 (p.value.size() > 120 ? p.value.substr(0, 120) + "..." : p.value);
+        }
     }
     return s + ")";
 }
@@ -679,6 +988,14 @@ bool Agent::redirects_only_own_output(const std::string& command,
         hint.status == blast_radius::ParseStatus::Unparseable) {
         return false;
     }
+    // If any stage changes cwd (`cd`/`pushd`), relative redirect targets do not resolve
+    // against workspace root; fail closed rather than mis-checking `./existing.txt`.
+    for (const std::string& seg : split_segments(command)) {
+        const std::vector<std::string> words = tokenize_segment(seg);
+        if (!words.empty() && (words[0] == "cd" || words[0] == "pushd")) {
+            return false;
+        }
+    }
     const RedirectScan scan = scan_truncating_redirects(command);
     if (scan.unterminated || scan.targets.empty()) {
         return false;
@@ -704,6 +1021,10 @@ bool Agent::redirects_only_own_output(const std::string& command,
             return false;
         }
         const std::string rel = abs.substr(base.size() + 1);
+        // Reject workspace symlinks or invalid paths before trusting `run_wrote_` or absence.
+        if (!registry_.filesystem().contained_path(rel).ok()) {
+            return false;
+        }
         if (run_wrote_.find(platform::lexically_normal(rel)) != run_wrote_.end()) {
             continue; // its own output, written earlier in this run
         }
@@ -738,7 +1059,10 @@ std::optional<tools::ToolResult> Agent::gate_call(
     // a mode that is trusted to edit is not thereby trusted to delete, and until this
     // existed there was no way to say so. Debug mode is the whole reason: it needs to
     // write and has no business deleting.
-    if (decl != nullptr && decl->irreversible && !policy_.allow_destructive) {
+    const bool patch_deletes =
+        name == "apply_patch" && patch_has_delete(param_value(params, "patch"));
+    if (((decl != nullptr && decl->irreversible) || patch_deletes) &&
+        !policy_.allow_destructive) {
         emit("tool_refused", {{"tool", name}, {"why", "mode policy: destructive"}});
         return tools::ToolResult::refused(
             "this mode does not permit tools that destroy data");
@@ -783,16 +1107,31 @@ std::optional<tools::ToolResult> Agent::gate_call(
     // directory, and a set keyed on raw bytes would forget its own writes over a slash.
     const std::string write_path =
         platform::lexically_normal(param_value(params, "path"));
-    const bool overwrites_content =
-        decl != nullptr && decl->mutates_workspace &&
-        (name == "write_file" || name == "commit_think_block") &&
-        run_wrote_.find(write_path) == run_wrote_.end() &&
-        registry_.would_overwrite_existing(write_path);
-    // apply_patch deletes are irreversible like delete_file; updates stay ungated like
-    // replace_in_file (exact match or refuse — a scalpel, not an overwrite).
-    const bool patch_deletes =
+    bool replace_empties_existing = false;
+    if (name == "replace_in_file" &&
+        run_wrote_.find(write_path) == run_wrote_.end()) {
+        const std::string new_text = param_value(params, "new_text");
+        const std::string old_text = param_value(params, "old_text");
+        const bool new_blank =
+            new_text.find_first_not_of(" \t\r\n") == std::string::npos;
+        if (new_blank && !old_text.empty()) {
+            const platform::FileContents cur =
+                registry_.filesystem().read_file_whole(write_path, 1U << 20);
+            if (cur.ok() && !cur.bytes.empty() &&
+                old_text.size() * 10 >= cur.bytes.size() * 9) {
+                replace_empties_existing = true;
+            }
+        }
+    }
+    const bool patch_empties =
         name == "apply_patch" &&
-        param_value(params, "patch").find("*** Delete File:") != std::string::npos;
+        patch_empties_existing_file(param_value(params, "patch"), run_wrote_, registry_);
+    const bool overwrites_content =
+        (decl != nullptr && decl->mutates_workspace &&
+         (name == "write_file" || name == "commit_think_block") &&
+         run_wrote_.find(write_path) == run_wrote_.end() &&
+         registry_.would_overwrite_existing(write_path)) ||
+        replace_empties_existing || patch_empties;
     const bool irreversible_tool =
         (decl != nullptr && decl->irreversible) || overwrites_content || patch_deletes;
     const bool write_gate = decl != nullptr && decl->mutates_workspace;

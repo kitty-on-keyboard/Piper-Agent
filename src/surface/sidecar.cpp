@@ -507,18 +507,16 @@ class RunInbox {
             if (awaiting != nullptr && surface::string_field(msg, "request_id") == *awaiting) {
                 reply_result(id, R"({"accepted":true})");
                 *answer = surface::bool_field(msg, "approved");
-                // Read even on a denial, and deliberately: "no to this one, yes to the
-                // rest" is not a coherent answer, so the flag only ever arrives with an
-                // approval from the UI. Latching it here rather than in the caller keeps
-                // the run-scoped consent in the one object that owns the card protocol.
-                if (surface::bool_field(msg, "allow_writes_for_run")) {
+                // Only latch run-scoped write consent on an APPROVED write-tool card
+                // (never on a denial or a command approval card).
+                if (*answer && pending_command_.empty() &&
+                    surface::bool_field(msg, "allow_writes_for_run")) {
                     allow_writes_for_run_ = true;
                 }
-                // Same latch, the command gate's half. Only on an APPROVAL and only for a
-                // card that actually carried a command: "always allow" attached to a
-                // denial, or to a write card, is not a coherent answer and the UI never
-                // sends one.
-                if (*answer && surface::bool_field(msg, "allow_command_for_run") &&
+                // Same latch, the command gate's half. Only on an APPROVAL, only for a
+                // non-irreversible command card.
+                if (*answer && !loop::is_irreversible(pending_hint_) &&
+                    surface::bool_field(msg, "allow_command_for_run") &&
                     !pending_command_.empty() &&
                     !command_allowed_for_run(pending_command_, pending_hint_)) {
                     const std::string opaque = loop::opaque_run_consent_key(
@@ -1154,17 +1152,24 @@ bool start_mission(const std::string& id, const std::string& message,
     std::string reasoning_brief;
     {
         const std::string requested = surface::string_field(message, "reasoning_effort");
+        const model::Family family =
+            session.tok ? session.tok->family() : model::Family::Qwen3;
         const std::optional<model::ReasoningEffort> level =
-            model::parse_reasoning_effort(requested);
+            model::parse_reasoning_effort(requested, family);
         if (!level.has_value()) {
-            end_run(run_id, "reasoning_effort must be one of low, medium or xhigh (got \"" +
-                            requested + "\"); note that this checkpoint family has no "
-                                        "'high' -- xhigh is the top level");
+            if (family == model::Family::Qwen4) {
+                end_run(run_id, "reasoning_effort must be one of off, low, high or xhigh (got \"" +
+                                requested + "\")");
+            } else {
+                end_run(run_id, "reasoning_effort must be one of low, medium or xhigh (got \"" +
+                                requested + "\"); note that this checkpoint family has no "
+                                            "'high' -- xhigh is the top level");
+            }
             return false;
         }
         const bool supported = model::supports_reasoning_effort(model_dir);
         if (supported) {
-            reasoning_brief = std::string(model::reasoning_instructions_for(*level));
+            reasoning_brief = std::string(model::reasoning_instructions_for(*level, family));
         }
         platform::Event ev;
         ev.kind = "reasoning_effort";
@@ -1182,6 +1187,9 @@ bool start_mission(const std::string& id, const std::string& message,
     }
 
     surface::ensure_registry(session, workspace, message, log, clock);
+    session.registry->set_write_scope(
+        surface::parse_string_array(message, "allowed_write_paths"),
+        surface::parse_string_array(message, "denied_write_paths"));
     const std::string& canonical_workspace = session.registry->workspace().root;
 
     session.ctx = std::make_unique<context::ContextStore>(mission);
@@ -1255,7 +1263,9 @@ bool start_mission(const std::string& id, const std::string& message,
         log.append(ev, clock);
     }
 
-    session.registry->set_skill_loaded_sink([&session, &log, &clock](const tools::SkillDetail& detail) {
+    auto skill_mu = std::make_shared<std::mutex>();
+    session.registry->set_skill_loaded_sink([&session, &log, &clock, skill_mu](const tools::SkillDetail& detail) {
+        const std::lock_guard<std::mutex> guard(*skill_mu);
         session.ctx->add_loaded_skill({detail.summary.id, detail.summary.name, detail.body});
         platform::Event ev;
         ev.kind = "skill_loaded";
@@ -1700,8 +1710,8 @@ bool continue_session(const std::string& id, const std::string& message,
     // The run this session IS, not the id of the request asking it to continue. A turn
     // added under a fresh per-request id would be invisible to any later resume of the run
     // it actually belongs to.
-    reply_result(id, R"({"accepted":true,"run_id":")" + session.run_id +
-                         R"(","started_run":true})");
+    reply_result(id, R"({"accepted":true,"run_id":)" + json_escape(session.run_id) +
+                         R"(,"started_run":true})");
     session.ctx->add_user_message(text,
                                   surface::parse_string_array(message, "image_paths"));
     return run_loop(session.run_id, session, inbox, cancel, log, clock);
@@ -1791,18 +1801,33 @@ bool dispatch_one(const std::string& message, surface::Session& session,
 volatile sig_atomic_t g_log_fd = -1;
 
 extern "C" void fatal_signal_handler(int sig) {
+    // Strictly async-signal-safe: no snprintf, no backtrace() (which may lock dyld/malloc).
     const int log_fd = g_log_fd;
     if (log_fd >= 0) {
-        char line[160];
-        const int n = std::snprintf(line, sizeof(line),
-                                    "{\"kind\":\"fatal_signal\",\"signal\":%d}\n", sig);
-        if (n > 0) {
-            const ssize_t w = ::write(log_fd, line, static_cast<std::size_t>(n));
-            (void)w;
+        char buf[64];
+        static constexpr char kPrefix[] = "{\"kind\":\"fatal_signal\",\"signal\":";
+        std::size_t pos = 0;
+        for (std::size_t i = 0; i < sizeof(kPrefix) - 1; ++i) {
+            buf[pos++] = kPrefix[i];
         }
-        void* frames[32];
-        const int depth = ::backtrace(frames, 32);
-        ::backtrace_symbols_fd(frames, depth, log_fd);
+        int s = sig;
+        if (s < 0) {
+            buf[pos++] = '-';
+            s = -s;
+        }
+        char digits[16];
+        std::size_t d = 0;
+        do {
+            digits[d++] = static_cast<char>('0' + (s % 10));
+            s /= 10;
+        } while (s > 0 && d < sizeof(digits));
+        while (d > 0) {
+            buf[pos++] = digits[--d];
+        }
+        buf[pos++] = '}';
+        buf[pos++] = '\n';
+        const ssize_t w = ::write(log_fd, buf, pos);
+        (void)w;
     }
     std::signal(sig, SIG_DFL);
     std::raise(sig);
@@ -2057,12 +2082,20 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
                       &awaiting_path, &answer_path, wall_start, &on_ask, &asks, &needs_input,
                       &pending_question]
         (const std::string& tool, const std::string& command, const std::string& preview, const tools::RiskHint& hint) -> bool {
-        if (loop::is_irreversible(hint)) {
+        const bool is_unparseable = hint.status == blast_radius::ParseStatus::Unparseable;
+        const bool is_opaque_cmd = !command.empty() && loop::opaque_script_command(command);
+        const bool requires_irreversible_gate =
+            loop::is_irreversible(hint) || is_unparseable || is_opaque_cmd;
+        if (requires_irreversible_gate) {
             const std::string cmd = command.empty() ? preview : command;
+            const std::string gate_name =
+                loop::is_irreversible(hint) ? "irreversible"
+                : is_unparseable            ? "unparseable"
+                                            : "opaque_script";
             if (packet.auto_approve_irreversible) {
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "approved"}, {"by", "task_policy"}};
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "approved"}, {"by", "task_policy"}};
                 log.append(ev, clock);
                 return true;
             }
@@ -2070,7 +2103,7 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
             if (denied_commands.count(cmd) > 0) {
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "denied"}, {"why", "previously denied"}};
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "denied"}, {"why", "previously denied"}};
                 log.append(ev, clock);
                 return false;
             }
@@ -2083,7 +2116,7 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
                 asks.push_back({pending_question, "allow,deny", ""});
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd},
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd},
                              {"answer", "needs_input"}, {"on_ask", on_ask}};
                 log.append(ev, clock);
                 cancel.cancel();
@@ -2092,7 +2125,7 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
 
             platform::Event ask_ev;
             ask_ev.kind = "approval";
-            ask_ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "ask"}};
+            ask_ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "ask"}};
             log.append(ask_ev, clock);
             log.flush();
 
@@ -2115,14 +2148,14 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
             if (res == IrreversibleAskResult::Allowed) {
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "approved"}, {"by", "orchestrator"}};
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "approved"}, {"by", "orchestrator"}};
                 log.append(ev, clock);
                 return true;
             } else if (res == IrreversibleAskResult::Denied) {
                 denied_commands.insert(cmd);
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "denied"}, {"by", "orchestrator"}};
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "denied"}, {"by", "orchestrator"}};
                 log.append(ev, clock);
                 return false;
             } else if (res == IrreversibleAskResult::Timeout) {
@@ -2130,7 +2163,7 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
                 denied_irreversible_detail = cmd;
                 platform::Event ev;
                 ev.kind = "approval";
-                ev.fields = {{"gate", "irreversible"}, {"tool", tool}, {"command", cmd}, {"answer", "timeout"}};
+                ev.fields = {{"gate", gate_name}, {"tool", tool}, {"command", cmd}, {"answer", "timeout"}};
                 log.append(ev, clock);
                 cancel.cancel();
                 return false;
@@ -2140,6 +2173,14 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
                 cancel.cancel();
                 return false;
             }
+        }
+        // Write-gate escalation (empty command): enforce auto_approve_writes explicitly.
+        if (command.empty()) {
+            if (!packet.auto_approve_writes) {
+                denied_irreversible_detail = "auto_approve_writes is false and write required approval";
+                return false;
+            }
+            return true;
         }
         if (!packet.auto_approve_exec) {
             denied_irreversible_detail = "auto_approve_exec is false and tool required approval";
@@ -2342,12 +2383,10 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
     }
 
     if (!plan_accum.empty()) {
-        std::error_code ec_p;
-        std::filesystem::path plan_file = std::filesystem::path(packet.cwd) / "PLAN.md";
-        std::ofstream pf(plan_file.string());
-        if (pf.is_open()) {
-            pf << plan_accum << "\n";
-            std::fprintf(stderr, "piper: plan written to %s (%zu chars)\n", plan_file.c_str(), plan_accum.size());
+        const platform::WorkspaceFs plan_fs(packet.cwd);
+        if (plan_fs.write_file_atomic("PLAN.md", plan_accum + "\n", false).ok()) {
+            std::fprintf(stderr, "piper: plan written to %s/PLAN.md (%zu chars)\n",
+                         plan_fs.root().c_str(), plan_accum.size());
             std::fflush(stderr);
         }
     }
@@ -2439,12 +2478,9 @@ int execute_task_packet(const TaskPacket& packet, surface::Session& session,
 }
 
 namespace {
-DaemonListener* g_active_daemon_listener = nullptr;
-void handle_daemon_sig(int sig) {
-    if (g_active_daemon_listener) {
-        g_active_daemon_listener->stop();
-    }
-    ::_exit(128 + sig);
+volatile std::sig_atomic_t g_daemon_stop_requested = 0;
+void handle_daemon_sig(int) {
+    g_daemon_stop_requested = 1;
 }
 
 static constexpr const char* kParentContractBanner =
@@ -2588,7 +2624,7 @@ int worker_main(int argc, char** argv) {
     if (subcommand == "serve") {
         DaemonConfig dcfg;
         dcfg.socket_path = socket_path.empty() ? default_socket_path() : socket_path;
-        dcfg.pid_path = default_pid_path();
+        dcfg.pid_path = socket_path.empty() ? default_pid_path() : (socket_path + ".pid");
         dcfg.idle_timeout_s = idle_timeout;
 
         DaemonListener listener(dcfg);
@@ -2600,7 +2636,7 @@ int worker_main(int argc, char** argv) {
         std::fprintf(stderr, "piper: keep-warm daemon listening on %s (PID %d, idle timeout %.0fs)\n",
                      dcfg.socket_path.c_str(), ::getpid(), dcfg.idle_timeout_s);
 
-        g_active_daemon_listener = &listener;
+        g_daemon_stop_requested = 0;
         std::signal(SIGINT, handle_daemon_sig);
         std::signal(SIGTERM, handle_daemon_sig);
 
@@ -2617,8 +2653,8 @@ int worker_main(int argc, char** argv) {
             }
         };
 
-        while (true) {
-            int client_fd = listener.accept_client();
+        while (g_daemon_stop_requested == 0) {
+            int client_fd = listener.accept_client(&g_daemon_stop_requested);
             if (client_fd < 0) {
                 std::fprintf(stderr, "piper: daemon idle timeout or shutdown\n");
                 break;
@@ -2684,9 +2720,16 @@ int worker_main(int argc, char** argv) {
                     }
                     if (bool_or("auto_approve_all", false)) {
                         pkt->auto_approve_exec = true;
+                        pkt->auto_approve_writes = true;
                         pkt->auto_approve_irreversible = true;
                     } else if (bool_or("auto_approve_irreversible", false)) {
                         pkt->auto_approve_irreversible = true;
+                    }
+                    {
+                        const std::string req_hook = str_or("orch_webhook", "");
+                        if (!req_hook.empty()) {
+                            pkt->orch_webhook = req_hook;
+                        }
                     }
                     {
                         // The client knows its own attachment; an older client that
@@ -2707,7 +2750,6 @@ int worker_main(int argc, char** argv) {
             ::close(client_fd);
         }
 
-        g_active_daemon_listener = nullptr;
         std::signal(SIGINT, SIG_DFL);
         std::signal(SIGTERM, SIG_DFL);
 
@@ -2722,12 +2764,12 @@ int worker_main(int argc, char** argv) {
     }
 
     std::string resolved_sock = socket_path.empty() ? default_socket_path() : socket_path;
-    if (!no_daemon && is_daemon_alive(resolved_sock)) {
+    if (!no_daemon && !cli_detach && is_daemon_alive(resolved_sock)) {
         std::error_code ec;
         std::string abs_task = std::filesystem::absolute(task_arg, ec).string();
         auto code = forward_to_daemon(resolved_sock, abs_task, jsonl, cli_auto_approve_irreversible,
                                       cli_auto_approve_all, cli_on_ask,
-                                      (cli_detach || jsonl) ? "wait" : "continue");
+                                      jsonl ? "wait" : "continue", cli_orch_webhook);
         if (code.has_value()) {
             return *code;
         }
@@ -2755,6 +2797,7 @@ int worker_main(int argc, char** argv) {
 
     if (cli_auto_approve_all) {
         packet_opt->auto_approve_exec = true;
+        packet_opt->auto_approve_writes = true;
         packet_opt->auto_approve_irreversible = true;
     } else if (cli_auto_approve_irreversible) {
         packet_opt->auto_approve_irreversible = true;

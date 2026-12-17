@@ -255,10 +255,22 @@ TEST(context_store_renders_skills_catalog_and_loaded_skills) {
     ctx.add_loaded_skill({"godoer", "Godoer", "Step 1: Check scene"});
 
     const auto msgs = ctx.render("");
-    REQUIRE(!msgs.empty());
-    const std::string& system_prompt = msgs[0].content;
-    CHECK(system_prompt.find("# Available skills\n\n- godoer: Godot skill\n- swift: Swift skill") != std::string::npos);
-    CHECK(system_prompt.find("# Loaded skills\n\n## Skill: Godoer\n\nStep 1: Check scene\n") != std::string::npos);
+    REQUIRE(msgs.size() >= 3);
+    // Instruction hierarchy: untrusted repo skills must never enter Role::System.
+    CHECK(msgs[0].role == lmp::model::Role::System);
+    CHECK(msgs[0].content.find("Step 1: Check scene") == std::string::npos);
+    CHECK(msgs[0].content.find("- godoer: Godot skill") == std::string::npos);
+
+    // Skills catalog sits in delimited untrusted Role::User context; loaded skills sit
+    // in delimited live-state Role::User context so mid-run loads never bust the KV prefix.
+    CHECK(msgs[1].role == lmp::model::Role::User);
+    CHECK(msgs[1].content.find("<untrusted_workspace_context>") != std::string::npos);
+    CHECK(msgs[1].content.find("# Available skills\n\n- godoer: Godot skill\n- swift: Swift skill") != std::string::npos);
+
+    const auto& last = msgs.back();
+    CHECK(last.role == lmp::model::Role::User);
+    CHECK(last.content.find("<untrusted_loaded_skills>") != std::string::npos);
+    CHECK(last.content.find("# Loaded skills\n\n## Skill: Godoer\n\nStep 1: Check scene\n") != std::string::npos);
 }
 
 TEST(resume_replays_checklist_handles_capitalized_ok_and_isolates_later_runs) {

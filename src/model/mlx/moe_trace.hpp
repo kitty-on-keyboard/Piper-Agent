@@ -20,8 +20,13 @@
 // untraced one and its tok/s figures are meaningless -- the ROUTING is what is being
 // collected, and routing is not affected by when it is read.
 //
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,13 +45,14 @@ class MoeTrace {
     // question that decides expert-aware drafting is how much of the routing is determined
     // by the TOKEN versus by the context -- and that cannot be asked of a trace that only
     // says which experts fired, not what fired them.
-    void set_token(int token) noexcept { token_ = token; }
+    void set_token(int token) noexcept { token_.store(token, std::memory_order_relaxed); }
 
     // Call once per MoE layer per token, with that token's chosen expert ids.
     void record(int layer, const int* experts, std::size_t count) {
         if (file_ == nullptr) {
             return;
         }
+        const std::lock_guard<std::mutex> lock(mu_);
         // The step advances when layer 0 comes round again: forward_moe is called once per
         // layer per token, in order, so layer 0 is the token boundary.
         if (layer <= first_layer_seen_) {
@@ -60,7 +66,7 @@ class MoeTrace {
         line_ += "{\"step\":";
         line_ += std::to_string(step_);
         line_ += ",\"token\":";
-        line_ += std::to_string(token_);
+        line_ += std::to_string(token_.load(std::memory_order_relaxed));
         line_ += ",\"layer\":";
         line_ += std::to_string(layer);
         line_ += ",\"experts\":[";
@@ -78,19 +84,29 @@ class MoeTrace {
     MoeTrace() {
         const char* path = std::getenv("LMP_MOE_TRACE");
         if (path != nullptr && *path != '\0') {
-            file_ = std::fopen(path, "wb");
+            const int fd =
+                ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                file_ = ::fdopen(fd, "wb");
+                if (file_ == nullptr) {
+                    ::close(fd);
+                }
+            }
         }
     }
     ~MoeTrace() {
+        const std::lock_guard<std::mutex> lock(mu_);
         if (file_ != nullptr) {
             std::fclose(file_);
+            file_ = nullptr;
         }
     }
 
+    std::mutex mu_;
     std::FILE* file_ = nullptr;
     std::string line_;
     long step_ = 0;
-    int token_ = -1;
+    std::atomic<int> token_{-1};
     int first_layer_seen_ = 1 << 30;
     bool seen_any_ = false;
 };

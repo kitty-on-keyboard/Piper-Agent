@@ -84,8 +84,17 @@ std::vector<Op> build_script(const std::vector<std::string>& a,
         ops.push_back({Tag::Equal, i});
     }
 
-    const std::size_t cells = (t.a_hi - t.lo) * (t.b_hi - t.lo);
-    if (cells > kDiffCellBudget) {
+    const std::size_t n = t.a_hi - t.lo;
+    const std::size_t m = t.b_hi - t.lo;
+    if (n == 0) {
+        for (std::size_t j = t.lo; j < t.b_hi; ++j) {
+            ops.push_back({Tag::Insert, j});
+        }
+    } else if (m == 0) {
+        for (std::size_t i = t.lo; i < t.a_hi; ++i) {
+            ops.push_back({Tag::Delete, i});
+        }
+    } else if (n > kDiffCellBudget / m) {
         degraded = true;
         for (std::size_t i = t.lo; i < t.a_hi; ++i) {
             ops.push_back({Tag::Delete, i});
@@ -208,6 +217,30 @@ std::string unified_diff(std::string_view a_text, std::string_view b_text,
     const std::vector<Op> ops = build_script(a, b, trim, degraded);
     const std::vector<Hunk> hunks =
         group_hunks(ops, static_cast<std::size_t>(std::max(0, context)));
+    if (hunks.empty()) {
+        // Only trailing newline differed (e.g. "foo\n" vs "foo"); emit an explicit
+        // no-newline hunk rather than a header-only diff with zero hunks.
+        if (a.empty()) {
+            return {};
+        }
+        const bool a_nl = !a_text.empty() && a_text.back() == '\n';
+        const bool b_nl = !b_text.empty() && b_text.back() == '\n';
+        if (a_nl == b_nl) {
+            return {};
+        }
+        std::string out = "--- " + from_label + "\n+++ " + to_label + "\n";
+        const std::size_t last = a.size();
+        out += "@@ -" + std::to_string(last) + ",1 +" + std::to_string(last) + ",1 @@\n";
+        out += "-" + a.back() + "\n";
+        if (!a_nl) {
+            out += "\\ No newline at end of file\n";
+        }
+        out += "+" + b.back() + "\n";
+        if (!b_nl) {
+            out += "\\ No newline at end of file\n";
+        }
+        return out;
+    }
 
     std::string out = "--- " + from_label + "\n+++ " + to_label + "\n";
     if (degraded) {

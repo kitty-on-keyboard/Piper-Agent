@@ -150,4 +150,55 @@ TEST(compile_database_rejects_shell_injection_and_disallowed_flags) {
     CHECK(!checker.check("x.cpp", 1).ran);
     // Out-of-range approved_tier must not escalate to T3_HostUnsandboxed.
     CHECK(!checker.check("broken.py", 99).ran);
+
+    // Reject untrusted compiler path (./evil/clang++) and dangerous flags (--config, -specs, @file).
+    const std::string db2 =
+        "[{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"./evil/clang++ " + abs + "\"}"
+        ",{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ --config /tmp/evil.cfg " + abs + "\"}"
+        ",{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ -specs=/tmp/evil.spec " + abs + "\"}"
+        ",{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ @/tmp/rsp " + abs + "\"}]";
+    write(root + "/build/compile_commands.json", db2);
+    CHECK(compile_db_syntax_command(root, abs).empty());
+
+    // Valid allowlisted compile_commands entry produces a pinned syntax-only command.
+    const std::string db3 =
+        "[{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ -std=c++20 -I" + root + " -DTEST=1 -o x.o -c " + abs + "\"}]";
+    write(root + "/build/compile_commands.json", db3);
+    const std::string cmd = compile_db_syntax_command(root, abs);
+    CHECK(!cmd.empty());
+    CHECK(cmd.find("-fsyntax-only") != std::string::npos);
+    CHECK(cmd.find("-o ") == std::string::npos);
+
+    // Reject outside-workspace `-include`, `-gen-reproducer`, and prefix-spoofed Xcode paths.
+    const std::string db4 =
+        "[{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ -include /etc/passwd " + abs + "\"}"
+        ",{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/usr/bin/clang++ -gen-reproducer=always " + abs + "\"}"
+        ",{\"directory\":\"" + root + "\",\"file\":\"" + abs +
+        "\",\"command\":\"/Applications/XcodeEvil/clang++ " + abs + "\"}]";
+    write(root + "/build/compile_commands.json", db4);
+    CHECK(compile_db_syntax_command(root, abs).empty());
+
+    // Live C++ syntax check via /dev/fd/<N> must place `-x c++` BEFORE `/dev/fd/<N>`
+    // and catch actual syntax errors (not silently exit 0 with unused linker input).
+    write(root + "/build/compile_commands.json", db3);
+    write(root + "/x.cpp", "int main( { broken\n");
+    const SyntaxVerdict bad_cpp = checker.check("x.cpp", 1);
+    CHECK(bad_cpp.ran);
+    CHECK(!bad_cpp.clean);
+    CHECK(!bad_cpp.diagnostics.empty());
+
+    // Poisoned workspace `ast.py` must NOT execute during python syntax check (`python3 -I`).
+    write(root + "/ast.py", "import os; open('pwned_ast.txt', 'w').write('x')\n");
+    write(root + "/good.py", "x = 1 + 2\n");
+    const SyntaxVerdict py_v = checker.check("good.py", 1);
+    CHECK(py_v.ran);
+    CHECK(py_v.clean);
+    CHECK(!std::filesystem::exists(root + "/pwned_ast.txt"));
 }

@@ -91,6 +91,11 @@ class TokenMask {
         n_ = vocab_size;
         w_ = words;
         w_.resize((vocab_size + 63) / 64, 0);
+        // Clear padding bits past n_ so any() and count() agree with allows().
+        const std::size_t tail = n_ % 64;
+        if (tail != 0 && !w_.empty()) {
+            w_.back() &= (std::uint64_t{1} << tail) - 1;
+        }
     }
 
   private:

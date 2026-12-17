@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cerrno>
+#include <csignal>
+#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -37,14 +39,32 @@ bool write_fd_all(int fd, std::string_view bytes) {
     return true;
 }
 
+// Ensure writing to a closed peer pipe yields EPIPE instead of killing the host
+// process with SIGPIPE (for example, when an MCP server exits mid-handshake).
+void disable_sigpipe_for_fd(int fd) {
+    if (fd < 0) {
+        return;
+    }
+#if defined(F_SETNOSIGPIPE)
+    (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
+#else
+    static std::once_flag sigpipe_once;
+    std::call_once(sigpipe_once, [] { ::signal(SIGPIPE, SIG_IGN); });
+#endif
+}
+
 } // namespace
 
 FdTransport::FdTransport(int read_fd, int write_fd, int stderr_fd)
     : read_fd_(read_fd), write_fd_(write_fd), stderr_fd_(stderr_fd) {
+    disable_sigpipe_for_fd(write_fd_);
     int wake[2]{-1, -1};
     if (::pipe(wake) != 0) {
         throw std::system_error(errno, std::generic_category(), "pipe (transport wakeup)");
     }
+    (void)::fcntl(wake[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(wake[1], F_SETFD, FD_CLOEXEC);
+    disable_sigpipe_for_fd(wake[1]);
     wake_read_fd_ = wake[0];
     wake_write_fd_ = wake[1];
 }

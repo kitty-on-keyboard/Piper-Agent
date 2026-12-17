@@ -519,3 +519,111 @@ TEST(qwen35_config_rejects_zero_divisors) {
     ::unlink((bad_dir + "/config.json").c_str());
     ::rmdir(bad_dir.c_str());
 }
+
+TEST(qwen4_config_family_chat_template_and_reasoning_effort) {
+    using lmp::model::mlxl::BackboneArch;
+    using lmp::model::mlxl::FfnKind;
+    using lmp::model::mlxl::backbone_arch_for;
+    using lmp::model::mlxl::ffn_kind_for;
+
+    CHECK(backbone_arch_for("qwen4_moe") == BackboneArch::Qwen4);
+    CHECK(backbone_arch_for("qwen4_moe_text") == BackboneArch::Qwen4);
+    CHECK(backbone_arch_for("qwen3_5_moe") == BackboneArch::Qwen35);
+    CHECK(backbone_arch_for("qwen3_5_text") == BackboneArch::Qwen35);
+    CHECK(backbone_arch_for("unknown") == BackboneArch::Unknown);
+    CHECK(ffn_kind_for("qwen4_moe") == FfnKind::Moe);
+    CHECK(ffn_kind_for("qwen4_moe_text") == FfnKind::Moe);
+
+    const std::string root = temp_dir();
+    REQUIRE(!root.empty());
+    {
+        std::ofstream out(root + "/config.json");
+        out << R"({
+  "model_type": "qwen4_moe",
+  "text_config": {
+    "model_type": "qwen4_moe_text",
+    "hidden_size": 2048,
+    "num_hidden_layers": 40,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "vocab_size": 248320,
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": 512,
+    "shared_expert_intermediate_size": 512,
+    "output_gate_type": "sigmoid",
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "indexer_n_heads": 4,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "ngram_size": 3,
+    "heads_per_ngram": 8,
+    "ngram_vocab_size_base": 10000000,
+    "ple_embed_dim": 2048,
+    "ple_conv_kernel_size": 4,
+    "ple_layer_ids": [2],
+    "mtp": {"num_hidden_layers": 1},
+    "mtp_num_hidden_layers": 1,
+    "max_position_embeddings": 1048576,
+    "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+  }
+})";
+    }
+    mlxl::Qwen35MoeConfig cfg;
+    REQUIRE(mlxl::load_qwen35_moe_config(root, cfg));
+    CHECK(cfg.arch() == BackboneArch::Qwen4);
+    CHECK(cfg.ffn_kind() == FfnKind::Moe);
+    CHECK(cfg.uses_sigmoid_gdn_gate());
+    CHECK_EQ(cfg.hc_count, 4);
+    CHECK_EQ(cfg.hc_lowrank, 256);
+    CHECK_EQ(cfg.ple_index_for(0), -1);
+    CHECK_EQ(cfg.ple_index_for(1), 0);
+    CHECK_EQ(cfg.mtp_block_size, 4);
+    CHECK(detect_model_family(root) == Family::Qwen4);
+
+    // 10 full layers * (2 * 2 * 256 * 2 = 2048 B KV + 2 * 1 * 128 * 2 = 512 B indexer) = 25,600 B/tok.
+    CHECK_EQ(kv_bytes_per_token(root), std::size_t{25600});
+
+    // Qwen4 tokenizer-compat fallback resolution.
+    const std::string compat_dir = root + "/tokenizer-compat";
+    ::mkdir(compat_dir.c_str(), 0700);
+    {
+        std::ofstream out(compat_dir + "/tokenizer.json");
+        out << "{}";
+    }
+    CHECK_EQ(resolve_tokenizer_json(root), compat_dir + "/tokenizer.json");
+
+    // Qwen4 reasoning_effort accepts off/low/high/xhigh and refuses medium.
+    CHECK(parse_reasoning_effort("off", Family::Qwen4).has_value());
+    CHECK(parse_reasoning_effort("low", Family::Qwen4).has_value());
+    CHECK(parse_reasoning_effort("high", Family::Qwen4).has_value());
+    CHECK(parse_reasoning_effort("xhigh", Family::Qwen4).has_value());
+    CHECK(!parse_reasoning_effort("medium", Family::Qwen4).has_value());
+    CHECK_EQ(std::string(reasoning_instructions_for(ReasoningEffort::High, Family::Qwen4)),
+             "Reasoning effort is set to high.");
+    CHECK_EQ(std::string(reasoning_instructions_for(ReasoningEffort::Off, Family::Qwen4)),
+             "Reasoning effort is set to off.");
+
+    // Family::Qwen4 loads the mini vocab and renders `tool` role turns + no-newline `<think>`.
+    QwenTokenizer q4tok;
+    REQUIRE(q4tok.load(tokenizer_path(), Family::Qwen4).ok);
+    ChatTemplate q4tpl(q4tok);
+    const std::vector<Message> msgs{
+        {Role::System, "sys"},
+        {Role::User, "hi"},
+        {Role::ToolResponse, "result"},
+    };
+    const std::vector<TokenId> rendered = q4tpl.render(msgs, "");
+    const std::string text = q4tok.decode(rendered);
+    CHECK(text.find("<|im_start|>tool\nresult\n<|im_end|>") != std::string::npos);
+    CHECK(text.find("<tool_response>") == std::string::npos);
+    // Generation prompt ends with `<think>` (no trailing newline).
+    REQUIRE(!rendered.empty());
+    CHECK_EQ(rendered.back(), q4tok.specials().think_open);
+}

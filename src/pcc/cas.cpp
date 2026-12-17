@@ -16,6 +16,7 @@ namespace {
 // dictionary, which drives the Z_NEED_DICT handshake -- and we always know the base
 // before we start, so the handshake is pure ceremony. Raw also saves six bytes a blob.
 constexpr int kRawWindowBits = -15;
+constexpr std::size_t kMaxBlobBytes = 256ULL * 1024ULL * 1024ULL;
 
 class ZStream {
   public:
@@ -42,6 +43,9 @@ const Bytef* as_bytes(std::string_view s) {
 }
 
 std::vector<unsigned char> compress(std::string_view data, std::string_view dict) {
+    if (data.size() > kMaxBlobBytes || dict.size() > kMaxBlobBytes) {
+        throw SqlError("cas blob exceeds maximum allowed size");
+    }
     ZStream z(true);
     z_stream& s = z.get();
     if (deflateInit2(&s, Z_BEST_COMPRESSION, Z_DEFLATED, kRawWindowBits, 8,
@@ -70,7 +74,6 @@ std::vector<unsigned char> compress(std::string_view data, std::string_view dict
 // whose size field disagrees with its data fails here instead of silently truncating.
 std::string decompress(std::span<const unsigned char> data, std::string_view dict,
                        std::size_t expected) {
-    constexpr std::size_t kMaxBlobBytes = 256u * 1024u * 1024u;
     if (expected > kMaxBlobBytes || data.size() > kMaxBlobBytes) {
         throw SqlError("cas blob exceeds maximum allowed size");
     }
@@ -100,8 +103,17 @@ std::string decompress(std::span<const unsigned char> data, std::string_view dic
 } // namespace
 
 std::string sha256_hex(std::string_view data) {
+    CC_SHA256_CTX ctx{};
+    CC_SHA256_Init(&ctx);
+    constexpr std::size_t kChunk = 1ULL << 30U; // < UINT32_MAX for CC_LONG safety
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const std::size_t n = std::min(kChunk, data.size() - off);
+        CC_SHA256_Update(&ctx, data.data() + off, static_cast<CC_LONG>(n));
+        off += n;
+    }
     std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
-    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest.data());
+    CC_SHA256_Final(digest.data(), &ctx);
 
     std::string hex(digest.size() * 2, '\0');
     constexpr char kHex[] = "0123456789abcdef";
@@ -127,6 +139,9 @@ void Cas::migrate(Db& db) {
 }
 
 std::string Cas::put(std::string_view content, std::string_view base) {
+    if (content.size() > kMaxBlobBytes) {
+        throw SqlError("cas blob exceeds maximum allowed size");
+    }
     const std::string hash = sha256_hex(content);
     if (contains(hash)) {
         return hash; // deduplicated: the same bytes are stored once, however they arrive
@@ -142,7 +157,7 @@ std::string Cas::put(std::string_view content, std::string_view base) {
         probe.bind(1, base);
         const bool known = probe.step();
         const int base_depth = known ? static_cast<int>(probe.column_int(0)) : -1;
-        if (known && base_depth < kMaxChainDepth) {
+        if (known && base_depth >= 0 && base_depth < kMaxChainDepth) {
             std::optional<std::string> loaded = get(base);
             if (loaded.has_value()) {
                 base_content = std::move(*loaded);
@@ -175,32 +190,51 @@ bool Cas::contains(std::string_view hash) const {
 }
 
 std::optional<std::string> Cas::load(std::string_view hash, int budget) const {
-    if (budget < 0) {
-        // Unreachable while put() maintains the depth invariant. It is checked anyway
-        // because the alternative failure -- a cycle introduced by a corrupt row -- is
-        // unbounded recursion, and a stack overflow is a much worse way to find out.
-        throw SqlError("delta chain exceeds the depth bound; blob table is corrupt");
-    }
-    Stmt stmt(*db_, "SELECT base, size, data FROM blob WHERE hash = ?");
-    stmt.bind(1, hash);
-    if (!stmt.step()) {
-        return std::nullopt;
-    }
-    const bool whole = stmt.column_is_null(0);
-    const std::string base = whole ? std::string() : stmt.column_text(0);
-    const auto size = static_cast<std::size_t>(stmt.column_int(1));
-    const std::vector<unsigned char> data = stmt.column_blob(2);
-
-    std::string dict;
-    if (!whole) {
-        std::optional<std::string> base_content = load(base, budget - 1);
-        if (!base_content.has_value()) {
-            throw SqlError("blob " + std::string(hash) + " is a delta against " + base +
+    struct Link {
+        std::string hash;
+        std::string base;
+        std::size_t size = 0;
+        std::vector<unsigned char> data;
+    };
+    std::vector<Link> chain;
+    std::string cur(hash);
+    int remaining = budget;
+    while (true) {
+        if (remaining < 0) {
+            throw SqlError("delta chain exceeds the depth bound; blob table is corrupt");
+        }
+        Stmt stmt(*db_, "SELECT base, size, data FROM blob WHERE hash = ?");
+        stmt.bind(1, cur);
+        if (!stmt.step()) {
+            if (chain.empty()) {
+                return std::nullopt;
+            }
+            throw SqlError("blob " + chain.back().hash + " is a delta against " + cur +
                            ", which is missing");
         }
-        dict = std::move(*base_content);
+        const bool whole = stmt.column_is_null(0);
+        const std::int64_t raw_size = stmt.column_int(1);
+        if (raw_size < 0 || static_cast<std::uint64_t>(raw_size) > kMaxBlobBytes) {
+            throw SqlError("cas blob exceeds maximum allowed size");
+        }
+        Link link;
+        link.hash = cur;
+        link.base = whole ? std::string() : stmt.column_text(0);
+        link.size = static_cast<std::size_t>(raw_size);
+        link.data = stmt.column_blob(2);
+        chain.push_back(std::move(link));
+        if (whole) {
+            break;
+        }
+        cur = chain.back().base;
+        --remaining;
     }
-    return decompress(data, dict, size);
+
+    std::string dict;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        dict = decompress(it->data, dict, it->size);
+    }
+    return dict;
 }
 
 std::optional<std::string> Cas::get(std::string_view hash) const {

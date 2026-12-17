@@ -84,10 +84,16 @@ inline QTensor expand_kv(const QTensor& t, int axis) {
         const mx::array k_idx = mx::arange(0, kL, mx::int32);
         const mx::array keep = mx::greater_equal(mx::expand_dims(q_idx, -1),
                                                  mx::expand_dims(k_idx, 0));
-        // finfo.min, not -inf: a fully masked row of -inf softmaxes to NaN, and the
-        // reference is explicit about using the most negative FINITE value instead.
-        const mx::array neg =
-            mx::astype(mx::array(std::numeric_limits<float>::lowest()), scores.dtype());
+        // finfo.min per dtype, not -inf: casting float::lowest() (-3.4028e38f) to
+        // bfloat16 (max ~3.3895e38) or float16 (max 65504) rounds to -inf, which
+        // softmaxes an all-masked row to NaN.
+        float neg_val = std::numeric_limits<float>::lowest();
+        if (scores.dtype() == mx::bfloat16) {
+            neg_val = -3.38e38f;
+        } else if (scores.dtype() == mx::float16) {
+            neg_val = -65504.0f;
+        }
+        const mx::array neg = mx::astype(mx::array(neg_val), scores.dtype());
         scores = mx::where(keep, scores, neg);
     }
     // precise=true accumulates the softmax in float32. The reference passes it, and the

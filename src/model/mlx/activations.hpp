@@ -79,6 +79,20 @@ compiled_rms_norm_gated_tail() {
     return f;
 }
 
+inline const std::function<std::vector<mx::array>(const std::vector<mx::array>&)>&
+compiled_rms_norm_gated_sigmoid_tail() {
+    static const auto f = mx::compile(+[](const std::vector<mx::array>& in) {
+        const mx::array& normed = in[0];
+        const mx::array& gate = in[1];
+        const mx::array gate_f = mx::astype(gate, mx::float32);
+        const mx::array sig_f = mx::sigmoid(gate_f);
+        return std::vector<mx::array>{
+            mx::astype(mx::multiply(sig_f, mx::astype(normed, mx::float32)),
+                       normed.dtype())};
+    });
+    return f;
+}
+
 } // namespace detail
 
 inline mx::array silu(const mx::array& x) {
@@ -89,16 +103,35 @@ inline mx::array swiglu(const mx::array& gate, const mx::array& up) {
     return detail::compiled_swiglu()({gate, up})[0];
 }
 
-// Matches mlx-lm Qwen3NextRMSNormGated: silu(gate) * rms_norm(hidden) in float32.
-// rms_norm stays outside the compiled region, as it does in the reference -- it is
-// already one fused fast op, and the reference's compiled node likewise contains no
-// RMSNorm.
+// Matches mlx-lm Qwen3NextRMSNormGated / Qwen4ExpRMSNormGated:
+// silu(gate) * rms_norm(hidden) for Qwen3.5, sigmoid(gate) * rms_norm(hidden) for Qwen4.
 inline mx::array precise_rms_norm_gated(const mx::array& hidden,
                                         const mx::array& gate,
                                         const mx::array& weight,
-                                        float eps) {
+                                        float eps,
+                                        bool use_sigmoid = false) {
     const mx::array normed = mx::fast::rms_norm(hidden, weight, eps);
+    if (use_sigmoid) {
+        return detail::compiled_rms_norm_gated_sigmoid_tail()({normed, gate})[0];
+    }
     return detail::compiled_rms_norm_gated_tail()({normed, gate})[0];
+}
+
+// Per-group RMSNorm matching ml-explore/mlx-lm Qwen4 RMSNorm(dim, group_size=d):
+// reshapes last axis into [..., num_groups, group_size], applies unweighted rms_norm
+// per group, restores shape, and multiplies by `weight` (already folded to `1 + w`).
+inline mx::array group_rms_norm(const mx::array& x,
+                                const mx::array& weight,
+                                int group_size,
+                                float eps) {
+    mx::Shape orig = x.shape();
+    mx::Shape grouped = orig;
+    const int last = orig.back();
+    grouped.back() = last / group_size;
+    grouped.push_back(group_size);
+    mx::array normed =
+        mx::reshape(mx::fast::rms_norm(mx::reshape(x, grouped), std::nullopt, eps), orig);
+    return mx::multiply(normed, weight);
 }
 
 } // namespace lmp::model::mlxl

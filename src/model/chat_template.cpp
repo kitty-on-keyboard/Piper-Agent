@@ -127,18 +127,27 @@ void ChatTemplate::append_message(const Message& m, std::string_view tools_json,
             break;
         }
         case Role::ToolResponse: {
-            // Qwen's template wraps tool results in <tool_response> INSIDE a user turn.
-            append(out, tok_.encode_template("user\n"));
-            out.push_back(s.tool_response_open);
-            append(out, tok_.encode_template("\n"));
-            // A tool that returns an image puts it HERE, inside the response block, ahead
-            // of whatever the tool said about it. This is still a user turn as far as the
-            // model is concerned, which is the role the reference template allows an
-            // image on.
-            append_images(m, out, placements, message_index);
-            append(out, tok_.encode_content(m.content));
-            append(out, tok_.encode_template("\n"));
-            out.push_back(s.tool_response_close);
+            if (traits.tool_response_as_tool_role) {
+                // Qwen4 uses a dedicated `tool` role turn without `<tool_response>` tags
+                // (encoding_qwen4.py: `<|im_start|>tool\n{content}\n<|im_end|>\n`).
+                append(out, tok_.encode_template("tool\n"));
+                append_images(m, out, placements, message_index);
+                append(out, tok_.encode_content(m.content));
+                append(out, tok_.encode_template("\n"));
+            } else {
+                // Qwen3's template wraps tool results in <tool_response> INSIDE a user turn.
+                append(out, tok_.encode_template("user\n"));
+                out.push_back(s.tool_response_open);
+                append(out, tok_.encode_template("\n"));
+                // A tool that returns an image puts it HERE, inside the response block, ahead
+                // of whatever the tool said about it. This is still a user turn as far as the
+                // model is concerned, which is the role the reference template allows an
+                // image on.
+                append_images(m, out, placements, message_index);
+                append(out, tok_.encode_content(m.content));
+                append(out, tok_.encode_template("\n"));
+                out.push_back(s.tool_response_close);
+            }
             break;
         }
     }
@@ -153,7 +162,9 @@ void ChatTemplate::append_generation_prompt(std::vector<TokenId>& out) const {
     append(out, tok_.encode_template("assistant\n"));
     if (traits.prime_think) {
         out.push_back(s.think_open);
-        append(out, tok_.encode_template("\n"));
+        if (traits.prime_think_newline) {
+            append(out, tok_.encode_template("\n"));
+        }
     }
 }
 

@@ -51,7 +51,9 @@ class Db {
 
     Db(const Db&) = delete;
     Db& operator=(const Db&) = delete;
-    Db(Db&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    Db(Db&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          txn_depth_(std::exchange(other.txn_depth_, 0)) {}
     Db& operator=(Db&& other) noexcept;
 
     // Statements with no results and no parameters: DDL, PRAGMA, BEGIN/COMMIT.
@@ -132,7 +134,7 @@ class Transaction {
 
   private:
     Db* db_;
-    std::string name_;
+    int depth_ = 0;
     bool done_ = false;
 };
 

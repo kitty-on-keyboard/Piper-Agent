@@ -74,6 +74,10 @@ lmp_add_test(test_model_bounds SOURCES test_model_bounds.cpp LABELS gate LINK lm
 add_dependencies(test_model_bounds lmp_mini_vocab)
 target_compile_definitions(test_model_bounds PRIVATE LMP_MINI_VOCAB_JSON="${LMP_MINI_VOCAB}")
 
+# Qwen4 PLE n-gram hashing + POSIX mmap safetensors storage. Pure CPU, runs in the gate.
+lmp_add_test(test_ngram_store SOURCES test_ngram_store.cpp LABELS gate LINK lmp_model simdjson
+             TIMEOUT 120)
+
 # Image -> patch tensor. Runs in the GATE: no checkpoint, no GPU, no MLX. The patch
 # ORDER it pins is a contract the vision tower cannot check for itself -- raster order and
 # merge-block order have identical shapes and both produce finite activations.
@@ -109,6 +113,13 @@ lmp_add_test(test_spec_cache SOURCES test_spec_cache.cpp LABELS realmodel LINK l
 # Metal but no weights, which is why it is `realmodel` yet finishes in milliseconds.
 lmp_add_test(test_switch_glu_fusion SOURCES test_switch_glu_fusion.cpp LABELS realmodel
              LINK lmp_model simdjson TIMEOUT 120)
+# Synthetic Qwen4-MoE end-to-end test (mHC, PLE mmap offload, QSA sparse attention,
+# sigmoid GDN, inline MTP, vision splice). Needs Metal but no checkpoint download.
+lmp_add_test(test_qwen4_model SOURCES test_qwen4_model.cpp LABELS realmodel
+             LINK lmp_model simdjson TIMEOUT 120)
+lmp_stage_metallib(test_qwen4_model)
+set_source_files_properties(test_qwen4_model.cpp PROPERTIES COMPILE_OPTIONS
+  "-Wno-conversion;-Wno-sign-conversion;-Wno-old-style-cast;-Wno-shadow")
 lmp_stage_metallib(test_spec_cache)
 # Same relaxation mlx_backend.cpp and the diag driver carry: this TU includes the vendored
 # MLX numerics directly, to drive Qwen35MoeModel's cache API below the backend seam.

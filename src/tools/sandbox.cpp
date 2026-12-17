@@ -1,5 +1,7 @@
 #include "src/tools/sandbox.hpp"
 
+#include "src/platform/fs.hpp"
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -91,19 +93,19 @@ std::string home_dir() {
     return home != nullptr && *home != '\0' ? resolve_real(home) : std::string();
 }
 
-void allow_subpath(std::string& profile, const std::string& path) {
+bool escape_sbpl_path(const std::string& path, std::string& escaped) {
     // An empty or relative path, or one containing control characters, cannot form a
     // safe SBPL string literal. Reject control chars and escape \ and " so a path
     // cannot break out of `(subpath "...")` and inject extra Seatbelt rules.
     if (path.empty() || path.front() != '/') {
-        return;
+        return false;
     }
     for (const char c : path) {
         if (c == '\0' || c == '\n' || c == '\r') {
-            return;
+            return false;
         }
     }
-    std::string escaped;
+    escaped.clear();
     escaped.reserve(path.size());
     for (const char c : path) {
         if (c == '\\' || c == '"') {
@@ -111,81 +113,284 @@ void allow_subpath(std::string& profile, const std::string& path) {
         }
         escaped.push_back(c);
     }
+    return true;
+}
+
+std::string escape_sbpl_ere_literal(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (const char c : s) {
+        switch (c) {
+            case '\\':
+            case '.':
+            case '^':
+            case '$':
+            case '*':
+            case '+':
+            case '?':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
+            case '|':
+                out.push_back('\\');
+                out.push_back(c);
+                break;
+            default:
+                out.push_back(c);
+                break;
+        }
+    }
+    return out;
+}
+
+std::string escape_sbpl_ci_ere(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() * 4);
+    for (const char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            const char lo = static_cast<char>(c | 0x20);
+            const char hi = static_cast<char>(lo - 32);
+            out.push_back('[');
+            out.push_back(lo);
+            out.push_back(hi);
+            out.push_back(']');
+            continue;
+        }
+        switch (c) {
+            case '\\':
+            case '.':
+            case '^':
+            case '$':
+            case '*':
+            case '+':
+            case '?':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
+            case '|':
+                out.push_back('\\');
+                out.push_back('\\');
+                out.push_back(c);
+                break;
+            case '"':
+                out.push_back('\\');
+                out.push_back('"');
+                break;
+            default:
+                out.push_back(c);
+                break;
+        }
+    }
+    return out;
+}
+
+std::string normalize_scope_rel_for_sbpl(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+    if (raw.empty() || raw.front() == '/') return {};
+    const std::string norm = platform::lexically_normal(raw);
+    if (norm.empty() || norm == "." || norm == ".." || norm.rfind("../", 0) == 0) {
+        return {};
+    }
+    return norm;
+}
+
+void allow_subpath(std::string& profile, const std::string& path) {
+    std::string escaped;
+    if (!escape_sbpl_path(path, escaped)) {
+        return;
+    }
     profile += "(allow file-write* (subpath \"" + escaped + "\"))\n";
+}
+
+void allow_literal_and_subpath(std::string& profile, const std::string& path) {
+    std::string escaped;
+    if (!escape_sbpl_path(path, escaped)) {
+        return;
+    }
+    profile += "(allow file-write* (literal \"" + escaped + "\"))\n";
+    profile += "(allow file-write* (subpath \"" + escaped + "\"))\n";
+}
+
+void deny_write_subpath(std::string& profile, const std::string& path) {
+    std::string escaped;
+    if (!escape_sbpl_path(path, escaped)) {
+        return;
+    }
+    profile += "(deny file-write* (subpath \"" + escaped + "\"))\n";
+    profile += "(deny file-write* (literal \"" + escaped + "\"))\n";
+}
+
+void deny_read_subpath(std::string& profile, const std::string& path) {
+    std::string escaped;
+    if (!escape_sbpl_path(path, escaped)) {
+        return;
+    }
+    profile += "(deny file-read* (subpath \"" + escaped + "\"))\n";
+    profile += "(deny file-read* (literal \"" + escaped + "\"))\n";
+}
+
+void deny_workspace_control_writes(std::string& profile, const std::string& root) {
+    std::string dummy;
+    if (!escape_sbpl_path(root, dummy)) {
+        return;
+    }
+    // Literal/subpath denials for exact control paths, plus case-insensitive POSIX ERE
+    // rules so APFS case-insensitive aliases (.GIT/config, .MCP.JSON) are blocked too.
+    static constexpr const char* kControlNames[] = {
+        ".git", ".piper", ".mcp.json", ".agents", ".cursor", ".claude",
+    };
+    for (const char* name : kControlNames) {
+        deny_write_subpath(profile, root + "/" + name);
+    }
+    const std::string ere_root = escape_sbpl_ere_literal(root);
+    // Double-escape backslashes for the SBPL string literal carrying the regex.
+    std::string sbpl_ere_root;
+    sbpl_ere_root.reserve(ere_root.size());
+    for (const char c : ere_root) {
+        if (c == '\\' || c == '"') {
+            sbpl_ere_root.push_back('\\');
+        }
+        sbpl_ere_root.push_back(c);
+    }
+    // Block top-level control entries and any nested .git (submodules) case-insensitively.
+    profile += "(deny file-write* (regex #\"^" + sbpl_ere_root +
+               "/(\\.[gG][iI][tT]|\\.[pP][iI][pP][eE][rR]|\\.[mM][cC][pP]\\.[jJ][sS][oO][nN]|"
+               "\\.[aA][gG][eE][nN][tT][sS]|\\.[cC][uU][rR][sS][oO][rR]|\\.[cC][lL][aA][uU][dD][eE])(/|$)\"))\n";
+    profile += "(deny file-write* (regex #\"^" + sbpl_ere_root +
+               "/.*/\\.[gG][iI][tT](/|$)\"))\n";
+}
+
+void deny_sensitive_home_reads(std::string& profile, const std::string& home,
+                               const std::string& root) {
+    if (home.empty()) {
+        return;
+    }
+    static constexpr const char* kSensitiveSubpaths[] = {
+        "/.ssh",
+        "/.aws",
+        "/.gnupg",
+        "/.kube",
+        "/.netrc",
+        "/.npmrc",
+        "/.pypirc",
+        "/.appstoreconnect",
+        "/.piper",
+        "/.config/gh",
+        "/.docker/config.json",
+        "/.gem/credentials",
+        "/Library/Keychains",
+        "/Library/Cookies",
+        "/Library/Safari",
+        "/Library/Application Support/Google/Chrome",
+    };
+    for (const char* rel : kSensitiveSubpaths) {
+        const std::string target = home + rel;
+        // Never break a workspace intentionally placed inside one of these paths.
+        if (platform::is_within(target, root) || platform::is_within(root, target)) {
+            continue;
+        }
+        deny_read_subpath(profile, target);
+    }
 }
 
 } // namespace
 
-std::string seatbelt_profile(const std::string& workspace_root) {
-    // Deny by default. Writes are the workspace, plus the narrow set of TOOLCHAIN STATE
-    // directories below -- no /tmp allowance, and emphatically not the per-user temp root.
-    // An earlier version allow-listed /private/var/folders wholesale for build scratch;
-    // that is the user's entire temp tree, which is precisely "writes outside the
-    // workspace", and the break-out test caught it. It still would: that test writes
-    // straight into the temp root, which stays denied here.
+std::string seatbelt_profile(const std::string& workspace_root,
+                             const SeatbeltOptions& opts) {
+    // Deny by default. Writes are the workspace (excluding control paths like .git,
+    // .piper, .mcp.json, .agents, .cursor, .claude), plus the narrow set of TOOLCHAIN
+    // STATE directories below -- no /tmp allowance, and emphatically not the per-user
+    // temp root.
     //
     // Network is confined here, in the profile, not by inspecting the command (S7.4).
-    // Non-loopback egress stays denied; loopback bind/connect is allowed so local HTTP
-    // integration tests (ThreadingHTTPServer on 127.0.0.1) work under T1 instead of
-    // thrashing on bind denial. Split by operation: outbound is gated on the REMOTE
-    // address (external connect stays denied), while inbound/bind are gated on the
-    // LOCAL address. A combined `(allow network* (local ip …))` would re-open egress.
-    // Reads stay open: toolchains legitimately read /usr and the SDKs, and the assets
-    // protected at T1 are the user's data and non-loopback network. Read confinement
-    // beyond that is a T2 property, and S7.2 already requires T2 for unattended runs.
+    // Non-loopback egress stays denied; loopback bind/connect is allowed unless
+    // opts.deny_network is set.
+    // High-value host credential stores under $HOME are explicitly read-denied even at
+    // T1 (defense-in-depth alongside T2 container isolation for unattended runs).
     const std::string root = resolve_real(workspace_root);
     std::string p;
     p += "(version 1)\n";
     p += "(allow default)\n";
     p += "(deny network*)\n";
-    p += "(allow network-outbound (remote ip \"localhost:*\"))\n";
-    p += "(allow network-inbound (local ip \"localhost:*\"))\n";
-    p += "(allow network-bind (local ip \"localhost:*\"))\n";
+    if (!opts.deny_network) {
+        p += "(allow network-outbound (remote ip \"localhost:*\"))\n";
+        p += "(allow network-inbound (local ip \"localhost:*\"))\n";
+        p += "(allow network-bind (local ip \"localhost:*\"))\n";
+    }
     p += "(deny file-write*)\n";
-    allow_subpath(p, root);
+    if (!opts.read_only_workspace) {
+        if (!opts.allowed_write_paths.empty()) {
+            for (const std::string& raw : opts.allowed_write_paths) {
+                if (raw == "." || raw == "./") {
+                    allow_subpath(p, root);
+                    continue;
+                }
+                const std::string norm = normalize_scope_rel_for_sbpl(raw);
+                if (!norm.empty()) {
+                    allow_literal_and_subpath(p, root + "/" + norm);
+                }
+            }
+        } else {
+            allow_subpath(p, root);
+        }
+        // Last matching rule wins in SBPL: carve out workspace control paths and
+        // task-denied paths AFTER allowing root / allowed_write_paths.
+        deny_workspace_control_writes(p, root);
+        std::string dummy;
+        if (escape_sbpl_path(root, dummy)) {
+            const std::string ere_root = escape_sbpl_ere_literal(root);
+            std::string sbpl_ere_root;
+            sbpl_ere_root.reserve(ere_root.size());
+            for (const char c : ere_root) {
+                if (c == '\\' || c == '"') sbpl_ere_root.push_back('\\');
+                sbpl_ere_root.push_back(c);
+            }
+            for (const std::string& raw : opts.denied_write_paths) {
+                const std::string norm = normalize_scope_rel_for_sbpl(raw);
+                if (norm.empty()) continue;
+                deny_write_subpath(p, root + "/" + norm);
+                p += "(deny file-write* (regex #\"^" + sbpl_ere_root + "/" +
+                     escape_sbpl_ci_ere(norm) + "(/|$)\"))\n";
+            }
+        }
+    }
 
     // --- toolchain state -----------------------------------------------------
-    //
-    // MEASURED, on the run that prompted this. `swift build` inside the jail died with
-    // "You don't have permission to save the file output-file-map.json", and the agent
-    // spent thirty turns trying to configure its way out of it.
-    //
-    // The cause is that macOS's atomic save does not write the destination file: it
-    // stages the bytes in the per-user ITEM REPLACEMENT directory and renames them into
-    // place. That directory is NOT TMPDIR and cannot be moved by setting TMPDIR -- it is
-    // .../T/TemporaryItems, read from confstr(). So a jail that denies it denies every
-    // atomic save any tool makes, into the workspace or anywhere else, and the error
-    // names the destination file rather than the staging directory that was actually
-    // refused. That is what made it unreadable.
-    //
-    // TemporaryItems ONLY, never .../T itself. mkdtemp, `echo > /var/folders/.../x` and
-    // every other ordinary write outside the workspace land in the temp root, which is
-    // still denied -- so this buys atomic saves without buying an escape hatch.
     const std::string user_temp = darwin_dir(_CS_DARWIN_USER_TEMP_DIR);
     if (!user_temp.empty()) {
         allow_subpath(p, user_temp + "/TemporaryItems");
     }
-    // The per-user CACHE directory (.../C), which is where clang puts its module cache.
-    // A cache is derived data by definition: losing it costs a rebuild and nothing else.
-    allow_subpath(p, darwin_dir(_CS_DARWIN_USER_CACHE_DIR));
+    if (!opts.read_only_workspace) {
+        allow_subpath(p, darwin_dir(_CS_DARWIN_USER_CACHE_DIR));
+    }
 
-    // Xcode's and SwiftPM's own state. Each of these is build output or a package cache
-    // that the tool creates, owns and can rebuild -- none of them is the user's work.
-    // Named individually rather than allowing ~/Library, which holds every application's
-    // data on the machine.
     const std::string home = home_dir();
     if (!home.empty()) {
-        allow_subpath(p, home + "/Library/Developer/Xcode/DerivedData");
-        allow_subpath(p, home + "/Library/Caches/org.swift.swiftpm");
-        allow_subpath(p, home + "/Library/org.swift.swiftpm");
-        allow_subpath(p, home + "/.swiftpm");
-        allow_subpath(p, home + "/Library/Caches/clang");
+        if (!opts.read_only_workspace) {
+            allow_subpath(p, home + "/Library/Developer/Xcode/DerivedData");
+            allow_subpath(p, home + "/Library/Caches/org.swift.swiftpm");
+            allow_subpath(p, home + "/Library/org.swift.swiftpm");
+            allow_subpath(p, home + "/.swiftpm");
+            allow_subpath(p, home + "/Library/Caches/clang");
+        }
+        deny_sensitive_home_reads(p, home, root);
     }
 
     p += "(allow file-write-data (literal \"/dev/null\"))\n";
     p += "(allow file-write-data (literal \"/dev/stdout\"))\n";
     p += "(allow file-write-data (literal \"/dev/stderr\"))\n";
     return p;
+}
+
+std::string seatbelt_profile(const std::string& workspace_root) {
+    return seatbelt_profile(workspace_root, SeatbeltOptions{});
 }
 
 namespace {
@@ -597,13 +802,17 @@ bool is_secret_env_key(std::string_view key) noexcept {
         "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GNUPGHOME",
         "KUBECONFIG", "GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "REDIS_URL",
         "NODE_AUTH_TOKEN", "NPM_TOKEN", "PYPI_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "DOCKER_HOST", "GIT_ASKPASS",
+        "SSH_ASKPASS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
     };
     for (const std::string_view e : kExact) {
         if (ascii_ieq(key, e)) return true;
     }
     static constexpr std::string_view kPrefix[] = {
         "AWS_", "AZURE_", "GCP_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GITHUB_",
-        "GITLAB_", "NPM_", "PYPI_", "SSH_",
+        "GITLAB_", "NPM_", "PYPI_", "SSH_", "DYLD_", "LD_", "LMP_", "PIPER_",
+        "DOCKER_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
     };
     for (const std::string_view p : kPrefix) {
         if (ascii_istarts(p)) return true;
@@ -611,7 +820,8 @@ bool is_secret_env_key(std::string_view key) noexcept {
     static constexpr std::string_view kSuffix[] = {
         "TOKEN", "SECRET", "KEY", "API_KEY", "APIKEY", "PASSWORD", "PASSWD",
         "CREDENTIAL", "CREDENTIALS", "PASSPHRASE", "PRIVATE_KEY", "SECRET_KEY",
-        "AUTH_TOKEN", "ACCESS_TOKEN", "BEARER",
+        "AUTH_TOKEN", "ACCESS_TOKEN", "BEARER", "PAT", "JWT", "AUTH", "COOKIE",
+        "CERT", "CERTIFICATE", "SESSION", "SESSION_ID", "SESSID", "CRED", "CREDS",
     };
     for (const std::string_view s : kSuffix) {
         if (ascii_ieq(key, s)) return true;
@@ -623,7 +833,32 @@ bool is_secret_env_key(std::string_view key) noexcept {
     return false;
 }
 
-std::vector<std::string> build_sandbox_environ(const std::string& tmp_dir) {
+bool is_allowlisted_sandbox_env_key(std::string_view key, bool container_client) noexcept {
+    static constexpr std::string_view kExact[] = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+        "LANG", "TZ", "TERM", "COLORTERM", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE",
+        "PWD", "SHLVL", "DEVELOPER_DIR", "SDKROOT", "CC", "CXX",
+        "CFLAGS", "CXXFLAGS", "LDFLAGS", "CPPFLAGS",
+        "CMAKE_PREFIX_PATH", "CMAKE_OSX_DEPLOYMENT_TARGET",
+        "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "GOCACHE",
+        "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8",
+        "NODE_ENV", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+        "ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS", "MallocNanoZone",
+    };
+    for (const std::string_view e : kExact) {
+        if (key == e) return true;
+    }
+    if (container_client && (key == "DOCKER_HOST" || key == "DOCKER_CONTEXT")) {
+        return true;
+    }
+    if (key.size() > 3 && key.substr(0, 3) == "LC_") return true;
+    if (key.size() > 4 && key.substr(0, 4) == "XDG_") return true;
+    return false;
+}
+
+std::vector<std::string> build_sandbox_environ(const std::string& tmp_dir,
+                                               bool container_client) {
     std::vector<std::string> env;
     bool has_tmpdir = false;
     if (environ != nullptr) {
@@ -632,7 +867,10 @@ std::vector<std::string> build_sandbox_environ(const std::string& tmp_dir) {
             const std::size_t eq = kv.find('=');
             if (eq == std::string_view::npos || eq == 0) continue;
             const std::string_view key = kv.substr(0, eq);
-            if (is_secret_env_key(key)) continue;
+            if (!is_allowlisted_sandbox_env_key(key, container_client)) continue;
+            const bool is_docker_client_var =
+                container_client && (key == "DOCKER_HOST" || key == "DOCKER_CONTEXT");
+            if (!is_docker_client_var && is_secret_env_key(key)) continue;
             if (key == "TMPDIR") {
                 env.push_back("TMPDIR=" + tmp_dir);
                 has_tmpdir = true;
@@ -736,7 +974,8 @@ void pump_output(int fd, pid_t pid, const ExecLimits& limits, ExecOutcome& out,
 
 ExecOutcome run_sandboxed(const ExecutionGrant& grant, const std::string& command,
                           const std::string& workspace_root, const std::string& cwd,
-                          const ExecLimits& limits, const model::CancelToken* cancel) {
+                          const ExecLimits& limits, const model::CancelToken* cancel,
+                          const SeatbeltOptions* seatbelt_opts) {
     ExecOutcome out;
     if (cancel != nullptr && cancel->cancelled()) {
         out.status = Status::Cancelled;
@@ -800,7 +1039,11 @@ ExecOutcome run_sandboxed(const ExecutionGrant& grant, const std::string& comman
     const bool jailed =
         grant.tier() != SandboxTier::T3_HostUnsandboxed && !containerised;
     const std::string& command_to_run = effective_command;
-    const std::string profile = jailed ? seatbelt_profile(workspace_root) : std::string();
+    const std::string profile =
+        jailed ? (seatbelt_opts != nullptr
+                      ? seatbelt_profile(workspace_root, *seatbelt_opts)
+                      : seatbelt_profile(workspace_root))
+               : std::string();
 
     Pipe pipe;
     if (!pipe.open()) {
@@ -812,7 +1055,7 @@ ExecOutcome run_sandboxed(const ExecutionGrant& grant, const std::string& comman
     // child uses only async-signal-safe syscalls between fork() and execve().
     const std::string tmp = scratch_dir(workspace_root);
     ::mkdir(tmp.c_str(), 0700);
-    std::vector<std::string> child_env_storage = build_sandbox_environ(tmp);
+    std::vector<std::string> child_env_storage = build_sandbox_environ(tmp, containerised);
     std::vector<char*> child_envp;
     child_envp.reserve(child_env_storage.size() + 1);
     for (std::string& s : child_env_storage) {

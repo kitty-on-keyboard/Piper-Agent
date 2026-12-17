@@ -42,10 +42,25 @@ std::string arg_str(const nlohmann::json& args, const char* key, std::string fal
 }
 
 std::int64_t arg_int(const nlohmann::json& args, const char* key, std::int64_t fallback) {
-    if (args.is_object() && args.contains(key) && args[key].is_number()) {
+    if (args.is_object() && args.contains(key) && args[key].is_number_integer()) {
         return args[key].get<std::int64_t>();
     }
     return fallback;
+}
+
+constexpr std::int64_t kMinTokenBudget = 1;
+constexpr std::int64_t kMaxTokenBudget = 64000;
+constexpr std::size_t kMaxFactBodyBytes = 256ULL * 1024ULL;
+constexpr std::size_t kMaxArtifactBytes = 16ULL * 1024ULL * 1024ULL;
+
+std::size_t clamp_budget(std::int64_t raw) {
+    if (raw < kMinTokenBudget) {
+        return static_cast<std::size_t>(kMinTokenBudget);
+    }
+    if (raw > kMaxTokenBudget) {
+        return static_cast<std::size_t>(kMaxTokenBudget);
+    }
+    return static_cast<std::size_t>(raw);
 }
 
 nlohmann::json schema(nlohmann::json properties, std::vector<std::string> required) {
@@ -101,7 +116,7 @@ void add_recall_tools(Server& server, Store& store) {
         lmp::pcc::RecallRequest req;
         req.query = arg_str(args, "query");
         req.session = arg_str(args, "session");
-        req.token_budget = static_cast<std::size_t>(arg_int(args, "token_budget", 1500));
+        req.token_budget = clamp_budget(arg_int(args, "token_budget", 1500));
         req.as_of.valid = arg_int(args, "as_of_valid", lmp::pcc::kNow);
         return recall_result(lmp::pcc::recall(store, req));
     });
@@ -119,9 +134,14 @@ void add_recall_tools(Server& server, Store& store) {
                                      {"session", kStringProp}},
                                     {"first_event", "last_event"});
     server.add_tool(std::move(rehydrate), [&store](const nlohmann::json& args, RequestContext&) {
-        const auto first = static_cast<std::uint64_t>(arg_int(args, "first_event", 0));
-        const auto last = static_cast<std::uint64_t>(arg_int(args, "last_event", 0));
-        const auto budget = static_cast<std::size_t>(arg_int(args, "token_budget", 4000));
+        const std::int64_t first_raw = arg_int(args, "first_event", 0);
+        const std::int64_t last_raw = arg_int(args, "last_event", 0);
+        if (first_raw < 0 || last_raw < 0 || first_raw > last_raw) {
+            return ToolResult::failure("first_event and last_event must be non-negative with first_event <= last_event");
+        }
+        const auto first = static_cast<std::uint64_t>(first_raw);
+        const auto last = static_cast<std::uint64_t>(last_raw);
+        const auto budget = clamp_budget(arg_int(args, "token_budget", 4000));
         return recall_result(
             lmp::pcc::rehydrate(store, first, last, budget, arg_str(args, "session")));
     });
@@ -150,6 +170,9 @@ void add_memory_tools(Server& server, Store& store) {
         rec.kind = lmp::pcc::kind::kFact;
         if (rec.key.empty() || rec.body.empty()) {
             return ToolResult::failure("key and body are both required");
+        }
+        if (rec.body.size() > kMaxFactBodyBytes) {
+            return ToolResult::failure("fact body exceeds 256 KiB limit");
         }
         return ToolResult::text("pcc://item/" + std::to_string(store.remember(std::move(rec))));
     });
@@ -211,6 +234,9 @@ void add_artifact_tools(Server& server, Store& store) {
         const std::string content = arg_str(args, "content");
         if (path.empty()) {
             return ToolResult::failure("path is required");
+        }
+        if (content.size() > kMaxArtifactBytes) {
+            return ToolResult::failure("artifact content exceeds 16 MiB limit");
         }
         const std::string session = arg_str(args, "session");
         // The predecessor is looked up rather than asked for: a caller that has to track
@@ -319,7 +345,11 @@ int main(int argc, char** argv) {
 
     try {
         Store store(path);
-        Server server(std::move(info));
+        Server::Options opts;
+        // Single worker thread: pcc::Store wraps one unsynchronized sqlite3* handle,
+        // savepoint nesting counter (txn_depth_), and last_insert_rowid() / changes().
+        opts.worker_threads = 1;
+        Server server(std::move(info), opts);
         add_recall_tools(server, store);
         add_memory_tools(server, store);
         add_artifact_tools(server, store);

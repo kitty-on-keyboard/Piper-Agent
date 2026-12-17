@@ -65,6 +65,11 @@ bool append_json_string(std::string& out, std::string_view in);
 // quietly stops being replayable (S2.1.4).
 bool base64_decode(std::string_view in, std::string& out);
 
+// Best-effort linear-time secret redaction for logs, journals, and shell output.
+// Replaces high-confidence credential literals (API keys, cloud keys, PEM private keys,
+// Bearer tokens) with `[REDACTED:...]`. Never throws.
+[[nodiscard]] std::string redact_secrets(std::string_view in);
+
 // One JSONL line, newline-terminated. Deterministic: field order is exactly as given.
 [[nodiscard]] std::string serialize_event(const Event& ev);
 

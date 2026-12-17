@@ -2,6 +2,8 @@
 
 #include "src/model/image_decode.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cassert> // the emit() field-name guard
 #include <cctype> // ordinal_width's digit test
@@ -1662,10 +1664,11 @@ void Agent::resolve_images(std::vector<model::Message>& messages,
     // The user-attached path (surface images on a message) has no tool call to gate and
     // so can only be caught here.
     const bool can_see = registry_.workspace().model_can_see;
+    const bool tokens_only = (pixels == nullptr && hashes == nullptr);
+    const tools::WorkspaceContext& ws = registry_.workspace();
+    const platform::WorkspaceFs& ws_fs = registry_.filesystem();
     for (model::Message& m : messages) {
         for (auto it = m.images.begin(); it != m.images.end();) {
-            model::PreprocessedImage pre;
-            std::uint64_t hash = 0;
             if (!can_see) {
                 // Named as a property of the MODEL, not of the file. "could not be read"
                 // would send the model looking for a problem with a picture that is
@@ -1676,6 +1679,53 @@ void Agent::resolve_images(std::vector<model::Message>& messages,
                 it = m.images.erase(it);
                 continue;
             }
+            if (tokens_only && ws_fs.valid()) {
+                const platform::ContainedPath resolved = ws_fs.contained_path(it->source);
+                struct ::stat st {};
+                if (resolved.ok() && ::lstat(resolved.absolute.c_str(), &st) == 0 &&
+                    S_ISREG(st.st_mode)) {
+                    const auto cit = image_token_cache_.find(resolved.absolute);
+                    if (cit != image_token_cache_.end() &&
+                        cit->second.size == static_cast<std::int64_t>(st.st_size) &&
+                        cit->second.mtime_sec == static_cast<std::int64_t>(st.st_mtimespec.tv_sec) &&
+                        cit->second.mtime_nsec == static_cast<std::int64_t>(st.st_mtimespec.tv_nsec) &&
+                        cit->second.max_image_tokens == ws.max_image_tokens) {
+                        if (!cit->second.valid) {
+                            m.content = "(the image at " + it->source +
+                                        " could not be read when this prompt was built, so it is not "
+                                        "shown here)\n" + m.content;
+                            it = m.images.erase(it);
+                            continue;
+                        }
+                        it->tokens = cit->second.tokens;
+                        ++it;
+                        continue;
+                    }
+                    model::PreprocessedImage pre;
+                    std::uint64_t hash = 0;
+                    const bool ok = load_image_for_prompt(it->source, pre, hash);
+                    CachedImageTokens entry;
+                    entry.size = static_cast<std::int64_t>(st.st_size);
+                    entry.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+                    entry.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+                    entry.max_image_tokens = ws.max_image_tokens;
+                    entry.tokens = ok ? pre.token_count() : 0;
+                    entry.valid = ok;
+                    image_token_cache_[resolved.absolute] = entry;
+                    if (!ok) {
+                        m.content = "(the image at " + it->source +
+                                    " could not be read when this prompt was built, so it is not "
+                                    "shown here)\n" + m.content;
+                        it = m.images.erase(it);
+                        continue;
+                    }
+                    it->tokens = entry.tokens;
+                    ++it;
+                    continue;
+                }
+            }
+            model::PreprocessedImage pre;
+            std::uint64_t hash = 0;
             if (!load_image_for_prompt(it->source, pre, hash)) {
                 m.content = "(the image at " + it->source +
                             " could not be read when this prompt was built, so it is not "
@@ -1728,7 +1778,7 @@ bool Agent::load_image_for_prompt(const std::string& path, model::PreprocessedIm
 }
 
 bool Agent::can_run_in_parallel(const std::string& name) const {
-    if (name == "plan") {
+    if (name == "plan" || name == "load_skill") {
         return false;
     }
     const tools::ToolDecl* decl = registry_.find(name);

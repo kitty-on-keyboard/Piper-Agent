@@ -259,6 +259,12 @@ TEST(check_framework_can_still_fail_here) {
     });
 }
 
+TEST(diff_handles_trailing_newline_only_change) {
+    const std::string out = unified_diff("foo\n", "foo", "a", "b");
+    CHECK(out.find("@@ -1,1 +1,1 @@") != std::string::npos);
+    CHECK(out.find("\\ No newline at end of file") != std::string::npos);
+}
+
 TEST(cas_rejects_oversized_expected_size_without_oom) {
     Db db = open_db();
     Cas cas(db);

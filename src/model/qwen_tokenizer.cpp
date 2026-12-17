@@ -7,17 +7,32 @@ namespace lmp::model {
 namespace ft = mlx_qwen_tokenizer;
 
 bool SpecialIds::complete() const noexcept {
-    return im_start != kInvalidToken && im_end != kInvalidToken &&
-           tool_call_open != kInvalidToken && tool_call_close != kInvalidToken &&
-           tool_response_open != kInvalidToken && tool_response_close != kInvalidToken &&
-           think_open != kInvalidToken && think_close != kInvalidToken;
+    return complete_for(Family::Qwen3);
+}
+
+bool SpecialIds::complete_for(Family family) const noexcept {
+    const bool core = im_start != kInvalidToken && im_end != kInvalidToken &&
+                      tool_call_open != kInvalidToken && tool_call_close != kInvalidToken &&
+                      think_open != kInvalidToken && think_close != kInvalidToken;
+    if (family == Family::Qwen4) {
+        // Qwen4 uses `<|im_start|>tool\n...` rather than `<tool_response>` wrappers.
+        return core;
+    }
+    return core && tool_response_open != kInvalidToken &&
+           tool_response_close != kInvalidToken;
 }
 
 QwenTokenizer::QwenTokenizer() = default;
 QwenTokenizer::~QwenTokenizer() = default;
 
 LoadStatus QwenTokenizer::load(const std::string& path, Family declared) {
-    if (declared != Family::Qwen3) {
+    // Clear prior loaded state first so a failed reload can never leave `loaded_ == true`
+    // with a null `tok_` pointer.
+    loaded_ = false;
+    specials_ = SpecialIds{};
+    tok_.reset();
+
+    if (declared != Family::Qwen3 && declared != Family::Qwen4) {
         return {false, "unsupported family"};
     }
     tok_ = std::make_unique<ft::Tokenizer>();
@@ -61,10 +76,11 @@ LoadStatus QwenTokenizer::load(const std::string& path, Family declared) {
     specials_.vision_start = lookup("<|vision_start|>");
     specials_.vision_end = lookup("<|vision_end|>");
     specials_.image_pad = lookup("<|image_pad|>");
-    if (!specials_.complete()) {
+    if (!specials_.complete_for(declared)) {
         tok_.reset();
-        return {false, "declared family Qwen3 but the structural tokens are incomplete; "
-                       "refusing to load"};
+        return {false, std::string("declared family ") +
+                           (declared == Family::Qwen4 ? "Qwen4" : "Qwen3") +
+                           " but the structural tokens are incomplete; refusing to load"};
     }
     family_ = declared;
     loaded_ = true;
@@ -137,12 +153,17 @@ void QwenTokenizer::export_mask_vocab(std::vector<std::string>& tokens,
 }
 
 QwenTokenizer::Stream::Stream(const QwenTokenizer& tok)
-    : dec_(std::make_unique<ft::StreamingDecoder>(tok.tok_->get_vocab())) {}
+    : dec_(tok.loaded() && tok.tok_ ? std::make_unique<ft::StreamingDecoder>(tok.tok_->get_vocab())
+                                    : nullptr) {}
 
 QwenTokenizer::Stream::~Stream() = default;
 
-std::string QwenTokenizer::Stream::push(TokenId id) { return dec_->decode(id); }
+std::string QwenTokenizer::Stream::push(TokenId id) {
+    return dec_ ? dec_->decode(id) : std::string{};
+}
 
-std::string QwenTokenizer::Stream::flush() { return dec_->flush(); }
+std::string QwenTokenizer::Stream::flush() {
+    return dec_ ? dec_->flush() : std::string{};
+}
 
 } // namespace lmp::model

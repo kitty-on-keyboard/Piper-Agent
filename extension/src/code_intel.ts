@@ -28,7 +28,7 @@ export function isPathWithinWorkspace(targetPath: string): boolean {
   for (const folder of folders) {
     const root = resolveWithParent(folder.uri.fsPath);
     const rel = path.relative(root, resolvedTarget);
-    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+    if (rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel))) {
       return true;
     }
   }
@@ -72,8 +72,10 @@ async function workspaceSymbols(query: string): Promise<string> {
     )) ?? [];
   const cache = new Map<string, string>();
   const lines: string[] = [];
-  for (const s of symbols.slice(0, 40)) {
+  for (const s of symbols) {
+    if (lines.length >= 40) break;
     const loc = s.location;
+    if (!isPathWithinWorkspace(loc.uri.fsPath)) continue;
     lines.push(
       formatLocation(
         loc.uri,
@@ -98,11 +100,14 @@ async function definitions(fsPath: string, line: number, character: number): Pro
     >("vscode.executeDefinitionProvider", uri, pos)) ?? [];
   const cache = new Map<string, string>();
   const lines: string[] = [];
-  for (const loc of locs.slice(0, 40)) {
+  for (const loc of locs) {
+    if (lines.length >= 40) break;
     if (loc instanceof vscode.Location) {
+      if (!isPathWithinWorkspace(loc.uri.fsPath)) continue;
       lines.push(formatLocation(loc.uri, loc.range, "definition", cache));
     } else {
       const target = loc.targetUri;
+      if (!isPathWithinWorkspace(target.fsPath)) continue;
       const range = loc.targetSelectionRange ?? loc.targetRange;
       lines.push(formatLocation(target, range, "definition", cache));
     }
@@ -124,7 +129,9 @@ async function references(fsPath: string, line: number, character: number): Prom
     )) ?? [];
   const cache = new Map<string, string>();
   const lines: string[] = [];
-  for (const loc of locs.slice(0, 60)) {
+  for (const loc of locs) {
+    if (lines.length >= 60) break;
+    if (!isPathWithinWorkspace(loc.uri.fsPath)) continue;
     lines.push(formatLocation(loc.uri, loc.range, "reference", cache));
   }
   return lines.join("\n");
@@ -201,6 +208,7 @@ async function renamePreview(
   const cache = new Map<string, string>();
   const lines: string[] = [];
   for (const [target, edits] of edit.entries()) {
+    if (!isPathWithinWorkspace(target.fsPath)) continue;
     // Compute relative path once per target URI for edit formatting
     const rel = relPath(target, cache);
     for (const e of edits) {

@@ -10,6 +10,8 @@
 // HUD are pinned outside the feed because they are live state rather than history.
 
 import * as crypto from "crypto";
+import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
 import { rememberableCommand } from "./allowlist";
 import { SidecarClient } from "./client";
@@ -156,6 +158,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    *  previous, unrelated plan asked for. */
   private planReady: string | undefined;
 
+  /** Outstanding approval cards issued by the sidecar, keyed by request_id.
+   *  Webview `approve` messages must reference a live request_id and may only
+   *  persist `remember` for the exact command on that card when `can_remember` is true. */
+  private pendingApprovals = new Map<string, ApprovalRequestNotification>();
+
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly client: SidecarClient,
@@ -182,9 +189,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this.planReady = n.plan;
       this.observe(n.run_id, "plan_ready", n);
     });
-    this.client.on("approval_request", (n: ApprovalRequestNotification) =>
-      this.observe(n.run_id, "approval", n)
-    );
+    this.client.on("approval_request", (n: ApprovalRequestNotification) => {
+      if (n.request_id) {
+        this.pendingApprovals.set(n.request_id, n);
+      }
+      this.observe(n.run_id, "approval", n);
+    });
     this.client.on("edit", (n: EditNotification) => void this.applyEdit(n));
     this.client.on("code_intel", (n: CodeIntelNotification) =>
       void handleCodeIntel(this.client, n)
@@ -199,6 +209,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       if (n.state !== "ready") {
         this.currentRunId = undefined;
         this.runInFlight = false;
+        this.pendingApprovals.clear();
       }
       this.post("model", n);
     });
@@ -225,6 +236,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       };
       this.currentRunId = undefined;
       this.runInFlight = false;
+      this.pendingApprovals.clear();
       this.post("model", this.model);
       this.fail(`The sidecar exited (code ${code ?? "signal"}). Nothing is loaded.`);
     });
@@ -233,6 +245,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       // (S14). It is shown, not summarized away.
       this.observe(n.run_id, "run_end", n);
       this.runInFlight = false;
+      this.pendingApprovals.clear();
       this.record(n);
       this.post("idle", {});
     });
@@ -373,6 +386,37 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    *  this answer, so a throw that skipped the reply would wedge the run until its wall
    *  clock -- holding 19 GB of weights -- and the user would see a hang with no cause.
    */
+  private static isProtectedControlPath(targetPath: string): boolean {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || folders.length === 0) return true;
+    const abs = path.resolve(targetPath);
+    for (const folder of folders) {
+      const root = path.resolve(folder.uri.fsPath);
+      const rel = path.relative(root, abs);
+      if (rel === "" || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+        continue;
+      }
+      const parts = rel.split(path.sep).filter(Boolean).map((p) => p.toLowerCase());
+      if (parts.length === 0) return true;
+      const top = parts[0];
+      if (
+        top === ".git" ||
+        top === ".piper" ||
+        top === ".mcp.json" ||
+        top === ".agents" ||
+        top === ".cursor" ||
+        top === ".claude"
+      ) {
+        return true;
+      }
+      if (parts.some((p) => p === ".git")) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
   private async applyEdit(n: EditNotification): Promise<void> {
     try {
       if (!isPathWithinWorkspace(n.path)) {
@@ -380,6 +424,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           n.request_id,
           false,
           `refused edit outside workspace: ${n.path}`
+        );
+        return;
+      }
+      if (SidebarProvider.isProtectedControlPath(n.path)) {
+        await this.client.editApplied(
+          n.request_id,
+          false,
+          `refused edit to protected workspace control path: ${n.path}`
         );
         return;
       }
@@ -773,28 +825,25 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         runId?: string;
       }) => {
         if (msg.kind === "approve" && typeof msg.id === "string") {
-          // "Always allow" is an approval PLUS a remembered rule. The rule is stored on
-          // this side, not the sidecar's: it has to outlive the run, and the sidecar
-          // deliberately owns no persistent state.
-          //
-          // It also has to reach the RUN, which settings cannot do: they are read at
-          // lmp/start, so the run that raised this card would ask about the identical
-          // command again on the next turn and the button would read as broken. The
-          // sidecar latches it for the rest of the run; settings carry it past the end.
-          if (typeof msg.remember === "string") this.remember(msg.remember);
-          // Run-scoped consent is the answer for everything "Always allow" cannot cover.
-          // Both roads end at the same latch in the sidecar; only the first also writes a
-          // rule to settings, and it is only offered where a rule can match.
-          // "Allow writes for this run" goes the OTHER way -- to the sidecar and not to
-          // settings. It must take effect on the next card of the run in flight, which
-          // nothing stored here can do: settings reach the sidecar at lmp/start, one run
-          // too late to help the run that asked. It is also the reason it is not
-          // persisted; consent given to one mission is not consent to the next.
+          const pending = this.pendingApprovals.get(msg.id);
+          if (!pending) return;
+          this.pendingApprovals.delete(msg.id);
+          const approved = msg.approved === true;
+          const isCommand = typeof pending.command === "string" && pending.command.length > 0;
+          const isIrreversible = pending.irreversible === true;
+          const canRemember =
+            approved &&
+            !isIrreversible &&
+            pending.can_remember === true &&
+            typeof msg.remember === "string" &&
+            msg.remember.length > 0 &&
+            msg.remember === pending.command;
+          if (canRemember) this.remember(msg.remember);
           void this.client.approve(
             msg.id,
-            msg.approved === true,
-            msg.allowWrites === true,
-            (typeof msg.remember === "string" && msg.remember !== "") || msg.allowForRun === true
+            approved,
+            approved && !isCommand && msg.allowWrites === true,
+            canRemember || (approved && isCommand && !isIrreversible && msg.allowForRun === true)
           );
         }
         if (msg.kind === "cancel") {
@@ -823,7 +872,15 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         if (msg.kind === "unload_model") void this.unloadModel();
         if (msg.kind === "pick_model") void vscode.commands.executeCommand("lmPipe.selectModel");
         if (msg.kind === "switch_model" && typeof msg.dir === "string") {
-          void this.switchModelDir(msg.dir);
+          const cfg = vscode.workspace.getConfiguration("lmPipe");
+          const allowed = new Set<string>(
+            [cfg.get<string>("modelDir", ""), ...cfg.get<string[]>("recentModelDirs", [])].filter(
+              (d): d is string => typeof d === "string" && d.length > 0
+            )
+          );
+          if (allowed.has(msg.dir)) {
+            void this.switchModelDir(msg.dir);
+          }
         }
         if (msg.kind === "ready") {
           // The view's script is up and listening -- NOW replay works. Anything posted
@@ -839,9 +896,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           // "write whatever key it names into the user's settings" is not a thing to
           // offer on trust.
           if (!SidebarProvider.LIVE_KEYS.includes(msg.key)) return;
-          void this.updateSetting(msg.key, msg.value).then(() => {
-            if (msg.key === "speculativeDecoding") void this.reloadSpecIfNeeded();
-          });
+          void this.handleWebviewSetting(msg.key, msg.value);
         }
         // The plan handoff. Carries no payload on purpose -- see `planReady`.
         if (msg.kind === "start_implementing") void this.startImplementing();
@@ -869,6 +924,112 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    *  another: they would become extra allowlist lines when settings are joined for the
    *  wire. Kept in sync with loop::is_allowlisted by matching its character set exactly;
    *  the authority is still the gate. */
+  private async handleWebviewSetting(key: string, value: unknown): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration("lmPipe");
+    const isFiniteIn = (v: unknown, lo: number, hi: number): boolean =>
+      typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi;
+
+    // Strict per-key schema validation for untrusted webview messages.
+    switch (key) {
+      case "mode":
+        if (value !== "agent" && value !== "plan" && value !== "debug") return;
+        break;
+      case "reasoningEffort":
+        if (value !== "" && value !== "low" && value !== "medium" && value !== "xhigh") return;
+        break;
+      case "sandboxTier":
+        if (value !== 0 && value !== 1 && value !== 2 && value !== 3) return;
+        if (value === 3 && cfg.get<number>("sandboxTier", 1) !== 3) {
+          const choice = await vscode.window.showWarningMessage(
+            "Switch LM_Pipe to UNSANDBOXED host execution (tier 3)? Shell commands will have your host permissions with no filesystem jail or egress denial.",
+            { modal: true },
+            "Enable tier 3",
+            "Cancel"
+          );
+          if (choice !== "Enable tier 3") {
+            this.pushSettings();
+            return;
+          }
+        }
+        break;
+      case "autoApproveExec":
+      case "autoApproveWrites":
+        if (typeof value !== "boolean") return;
+        if (value === true && cfg.get<boolean>(key, false) !== true) {
+          const label =
+            key === "autoApproveExec"
+              ? "auto-approve reversible shell commands"
+              : "auto-approve workspace file writes";
+          const choice = await vscode.window.showWarningMessage(
+            `Enable LM_Pipe ${label} without per-call approval cards?`,
+            { modal: true },
+            "Enable",
+            "Cancel"
+          );
+          if (choice !== "Enable") {
+            this.pushSettings();
+            return;
+          }
+        }
+        break;
+      case "showThinking":
+      case "speculativeDecoding":
+      case "commitThink":
+      case "shadowCompact":
+        if (typeof value !== "boolean") return;
+        break;
+      case "sampling.temperature":
+        if (!isFiniteIn(value, 0, 2)) return;
+        break;
+      case "sampling.topP":
+        if (!isFiniteIn(value, 0.0001, 1)) return;
+        break;
+      case "sampling.topK":
+        if (!isFiniteIn(value, 0, 100000)) return;
+        break;
+      case "sampling.minP":
+        if (!isFiniteIn(value, 0, 1)) return;
+        break;
+      case "sampling.repetitionPenalty":
+        if (!isFiniteIn(value, 0.5, 2.5)) return;
+        break;
+      case "maxIterations":
+        if (!isFiniteIn(value, 1, 10000)) return;
+        break;
+      case "wallClockSeconds":
+      case "stallSeconds":
+        if (!isFiniteIn(value, 1, 86400)) return;
+        break;
+      case "prompts.agent":
+      case "prompts.plan":
+      case "prompts.debug":
+        if (typeof value !== "string" || value.length > 65536) return;
+        break;
+      case "verifyContract": {
+        if (typeof value !== "string" || value.length > 4096) return;
+        const trimmed = value.trim();
+        const prev = cfg.get<string>("verifyContract", "").trim();
+        if (trimmed && trimmed !== prev) {
+          const choice = await vscode.window.showWarningMessage(
+            `Set LM_Pipe check command to:\n${trimmed}\n\nThis command runs automatically after edit turns.`,
+            { modal: true },
+            "Set check command",
+            "Cancel"
+          );
+          if (choice !== "Set check command") {
+            this.pushSettings();
+            return;
+          }
+        }
+        break;
+      }
+      default:
+        return;
+    }
+    await this.updateSetting(key, value);
+    if (key === "speculativeDecoding") await this.reloadSpecIfNeeded();
+  }
+
   private remember(command: unknown): void {
     const trimmed = rememberableCommand(command);
     if (!trimmed) return;
@@ -878,7 +1039,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     void cfg.update(
       "allowedCommands",
       [...current, trimmed],
-      vscode.ConfigurationTarget.Workspace
+      vscode.ConfigurationTarget.Global
     );
   }
 
@@ -913,14 +1074,37 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this.post("attached", { id, error: "no workspace is open" });
       return;
     }
+    const maxEncodedBytes = 28 * 1024 * 1024;
+    const maxDecodedBytes = 20 * 1024 * 1024;
+    if (dataBase64.length === 0 || dataBase64.length > maxEncodedBytes) {
+      this.post("attached", { id, error: "image exceeds 20 MB limit" });
+      return;
+    }
     try {
+      const lmpDir = path.join(root, ".lmp");
+      const attDir = path.join(lmpDir, "attachments");
+      for (const d of [lmpDir, attDir]) {
+        try {
+          if (fs.lstatSync(d).isSymbolicLink()) {
+            this.post("attached", { id, error: "refused symlinked attachments directory" });
+            return;
+          }
+        } catch {
+          /* does not exist yet */
+        }
+      }
+      const bytes = Buffer.from(dataBase64, "base64");
+      if (bytes.length === 0 || bytes.length > maxDecodedBytes) {
+        this.post("attached", { id, error: "invalid or oversized image payload" });
+        return;
+      }
       const dir = vscode.Uri.joinPath(vscode.Uri.file(root), ".lmp", "attachments");
       await vscode.workspace.fs.createDirectory(dir);
       // The extension is what names the file, never the page: a name off the drop event
       // is attacker-influenced content and `../` in it would escape the directory.
       const ext = extensionOf(typeof name === "string" ? name : "");
       const file = vscode.Uri.joinPath(dir, `${Date.now()}-${this.attachSeq++}${ext}`);
-      await vscode.workspace.fs.writeFile(file, Buffer.from(dataBase64, "base64"));
+      await vscode.workspace.fs.writeFile(file, bytes);
       this.post("attached", { id, path: file.fsPath, name: typeof name === "string" ? name : "image" });
     } catch (e) {
       this.post("attached", { id, error: e instanceof Error ? e.message : String(e) });

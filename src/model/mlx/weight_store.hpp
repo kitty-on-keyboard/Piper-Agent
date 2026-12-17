@@ -3,17 +3,22 @@
 
 #if LMP_HAVE_MLX
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <functional>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <simdjson.h>
+
+#include "src/model/mlx/safetensors_mmap.hpp"
+#include "src/platform/fs.hpp"
 
 #include "mlx/array.h"
 #include "mlx/io.h"
@@ -47,22 +52,69 @@ struct QuantSpec {
 
 class WeightStore {
 public:
-    bool load_directory(const std::string& model_dir) {
+    bool load_directory(const std::string& model_dir,
+                        const std::function<bool(std::string_view)>& skip_key = {}) {
         namespace fs = std::filesystem;
         weights_.clear();
         quant_specs_.clear();
         default_quant_ = QuantSpec{};
         load_quantization_config(model_dir);
+
+        std::vector<fs::path> shard_paths;
         for (const auto& entry : fs::directory_iterator(model_dir)) {
-            if (!entry.is_regular_file()) {
+            if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+                shard_paths.push_back(entry.path());
+            }
+        }
+        std::sort(shard_paths.begin(), shard_paths.end());
+
+        for (const fs::path& shard_path : shard_paths) {
+            if (!skip_key) {
+                auto loaded = mx::load_safetensors(shard_path.string());
+                for (auto& [key, tensor] : loaded.first) {
+                    weights_.emplace(std::move(key), std::move(tensor));
+                }
                 continue;
             }
-            if (entry.path().extension() != ".safetensors") {
+            SafetensorsMmap mm;
+            std::string err;
+            if (!mm.open(shard_path.string(), /*random_access=*/false, err)) {
+                throw std::runtime_error(err);
+            }
+            std::size_t n_skip = 0;
+            std::size_t n_keep = 0;
+            for (const auto& [k, _] : mm.tensors()) {
+                if (skip_key(k)) {
+                    ++n_skip;
+                } else {
+                    ++n_keep;
+                }
+            }
+            if (n_keep == 0) {
+                continue; // Entire shard is offloaded (e.g. pure PLE n-gram shard).
+            }
+            if (n_skip == 0) {
+                mm.close();
+                auto loaded = mx::load_safetensors(shard_path.string());
+                for (auto& [key, tensor] : loaded.first) {
+                    weights_.emplace(std::move(key), std::move(tensor));
+                }
                 continue;
             }
-            auto loaded = mx::load_safetensors(entry.path().string());
-            for (auto& [key, tensor] : loaded.first) {
-                weights_.emplace(std::move(key), std::move(tensor));
+            // Mixed shard: extract ONLY non-skipped tensors directly from mmap so huge
+            // offloaded tensors (e.g. multi-GB PLE n-gram shards) never touch Metal RAM.
+            std::vector<mx::array> kept_buf;
+            kept_buf.reserve(n_keep);
+            for (const auto& [k, meta] : mm.tensors()) {
+                if (skip_key(k)) {
+                    continue;
+                }
+                mx::array arr = array_from_mmap(mm, meta);
+                kept_buf.push_back(arr);
+                weights_.emplace(k, std::move(arr));
+            }
+            if (!kept_buf.empty()) {
+                mx::eval(kept_buf);
             }
         }
         if (weights_.empty()) {
@@ -129,6 +181,20 @@ public:
     void set(std::string key, mx::array value) { weights_.insert_or_assign(std::move(key), std::move(value)); }
 
     void erase(const std::string& key) { weights_.erase(key); }
+
+    void remap_quant_spec(const std::string& old_base, const std::string& new_base) {
+        if (old_base == new_base) return;
+        const auto it = quant_specs_.find(old_base);
+        if (it != quant_specs_.end()) {
+            QuantSpec spec = it->second;
+            quant_specs_.erase(it);
+            quant_specs_.insert_or_assign(new_base, std::move(spec));
+        }
+    }
+
+    [[nodiscard]] std::unordered_map<std::string, QuantSpec>& mutable_quant_specs() {
+        return quant_specs_;
+    }
 
     [[nodiscard]] std::unordered_map<std::string, mx::array>& mutable_weights() { return weights_; }
 
@@ -201,16 +267,15 @@ public:
 
 private:
     void load_quantization_config(const std::string& model_dir) {
-        const std::string path = model_dir + "/config.json";
-        std::ifstream in(path);
-        if (!in) {
+        constexpr std::size_t kMaxConfigBytes = 4ULL * 1024ULL * 1024ULL;
+        const lmp::platform::FileContents fc =
+            lmp::platform::read_file_whole(model_dir + "/config.json", kMaxConfigBytes);
+        if (!fc.ok()) {
             return;
         }
-        std::ostringstream buf;
-        buf << in.rdbuf();
         simdjson::dom::parser parser;
         simdjson::dom::element root;
-        if (parser.parse(buf.str()).get(root)) {
+        if (parser.parse(fc.bytes).get(root)) {
             return;
         }
         simdjson::dom::element quant;
@@ -223,8 +288,12 @@ private:
         int64_t default_group = default_quant_.group_size;
         (void)quant["bits"].get_int64().get(default_bits);
         (void)quant["group_size"].get_int64().get(default_group);
-        default_quant_.bits = static_cast<int>(default_bits);
-        default_quant_.group_size = static_cast<int>(default_group);
+        if (default_bits > 0 && default_bits <= 32) {
+            default_quant_.bits = static_cast<int>(default_bits);
+        }
+        if (default_group > 0) {
+            default_quant_.group_size = static_cast<int>(default_group);
+        }
         std::string_view mode;
         if (!quant["mode"].get_string().get(mode)) {
             default_quant_.mode = std::string(mode);
@@ -247,10 +316,71 @@ private:
             int64_t group = spec.group_size;
             (void)spec_obj["bits"].get_int64().get(bits);
             (void)spec_obj["group_size"].get_int64().get(group);
-            spec.bits = static_cast<int>(bits);
-            spec.group_size = static_cast<int>(group);
+            if (bits > 0 && bits <= 32) {
+                spec.bits = static_cast<int>(bits);
+            }
+            if (group > 0) {
+                spec.group_size = static_cast<int>(group);
+            }
+            std::string_view m;
+            if (!spec_obj["mode"].get_string().get(m)) {
+                spec.mode = std::string(m);
+            }
             quant_specs_.emplace(key, spec);
         }
+    }
+
+    static mx::array array_from_mmap(const SafetensorsMmap& mm, const StTensorMeta& meta) {
+        const std::uint8_t* ptr = mm.tensor_bytes(meta);
+        if (ptr == nullptr) {
+            throw std::runtime_error("WeightStore: invalid mmap tensor slice");
+        }
+        mx::Shape shape;
+        shape.reserve(meta.shape.size());
+        std::size_t numel = 1;
+        for (std::int64_t d : meta.shape) {
+            shape.push_back(static_cast<int>(d));
+            numel *= static_cast<std::size_t>(d);
+        }
+        auto copy_typed = [&]<typename T>(mx::Dtype dt) -> mx::array {
+            std::vector<T> buf(numel);
+            if (numel > 0) {
+                std::memcpy(buf.data(), ptr, numel * sizeof(T));
+            }
+            return mx::array(buf.data(), shape, dt);
+        };
+        switch (meta.dtype) {
+            case StDtype::Bool:
+                return copy_typed.template operator()<std::uint8_t>(mx::bool_);
+            case StDtype::U8:
+                return copy_typed.template operator()<std::uint8_t>(mx::uint8);
+            case StDtype::I8:
+                return copy_typed.template operator()<std::int8_t>(mx::int8);
+            case StDtype::U16:
+                return copy_typed.template operator()<std::uint16_t>(mx::uint16);
+            case StDtype::I16:
+                return copy_typed.template operator()<std::int16_t>(mx::int16);
+            case StDtype::U32:
+                return copy_typed.template operator()<std::uint32_t>(mx::uint32);
+            case StDtype::I32:
+                return copy_typed.template operator()<std::int32_t>(mx::int32);
+            case StDtype::U64:
+                return copy_typed.template operator()<std::uint64_t>(mx::uint64);
+            case StDtype::I64:
+                return copy_typed.template operator()<std::int64_t>(mx::int64);
+            case StDtype::F32:
+                return copy_typed.template operator()<float>(mx::float32);
+            case StDtype::BF16:
+                return mx::view(copy_typed.template operator()<std::uint16_t>(mx::uint16),
+                                mx::bfloat16);
+            case StDtype::F16:
+                return mx::view(copy_typed.template operator()<std::uint16_t>(mx::uint16),
+                                mx::float16);
+            case StDtype::F64:
+            case StDtype::Unknown:
+                break;
+        }
+        throw std::runtime_error("WeightStore: unsupported mmap safetensors dtype");
     }
 
     [[nodiscard]] QuantSpec lookup_quant(const std::string& base_key) const {
@@ -260,10 +390,19 @@ private:
         }
         const mx::array& weight = get(base_key + ".weight");
         const mx::array& scales = get(base_key + ".scales");
+        if (weight.ndim() == 0 || scales.ndim() == 0) {
+            throw std::runtime_error("Quantized tensor has rank 0: " + base_key);
+        }
         const int packed_cols = static_cast<int>(weight.shape().back());
         const int scale_cols = static_cast<int>(scales.shape().back());
         QuantSpec spec = default_quant_;
-        spec.bits = std::max(1, (packed_cols * 32) / (scale_cols * spec.group_size));
+        if (scale_cols <= 0 || spec.group_size <= 0) {
+            throw std::runtime_error("Invalid quantization shape/group_size for: " + base_key);
+        }
+        const std::int64_t denom =
+            static_cast<std::int64_t>(scale_cols) * static_cast<std::int64_t>(spec.group_size);
+        const std::int64_t bits = (static_cast<std::int64_t>(packed_cols) * 32LL) / denom;
+        spec.bits = static_cast<int>(std::clamp<std::int64_t>(bits, 1LL, 32LL));
         return spec;
     }
 

@@ -51,7 +51,7 @@ class SpscChannel {
     // that on every single push for an answer that is almost always "no". Safe because the
     // cache is a stale LOWER bound: head_ only increases, so `tail - head_cached_` can only
     // over-estimate the occupancy, and an over-estimate costs a refresh, never a lost slot.
-    [[nodiscard]] bool try_push(T&& value) noexcept {
+    [[nodiscard]] bool try_push(T&& value) {
         const std::size_t tail = tail_.load(std::memory_order_relaxed);
         if (tail - head_cached_ >= slots_.size()) {
             head_cached_ = head_.load(std::memory_order_acquire);
@@ -75,7 +75,7 @@ class SpscChannel {
     // still holds: tail_cached_ came from an earlier ACQUIRE load of tail_, which
     // synchronised-with the producer's release store, and every slot below that value was
     // written before it. Reading only slots below tail_cached_ stays inside that guarantee.
-    [[nodiscard]] bool try_pop(T& out) noexcept {
+    [[nodiscard]] bool try_pop(T& out) {
         const std::size_t head = head_.load(std::memory_order_relaxed);
         if (head == tail_cached_) {
             tail_cached_ = tail_.load(std::memory_order_acquire);
@@ -99,9 +99,13 @@ class SpscChannel {
         }
         {
             std::unique_lock<std::mutex> lock(wait_mu_);
-            waiters_.fetch_add(1, std::memory_order_seq_cst);
-            wait_cv_.wait_for(lock, timeout, [this] {
-                return !empty() || closed();
+            const std::uint64_t seen_wake = wake_epoch_;
+            waiters_.fetch_add(1, std::memory_order_relaxed);
+            // Pairs with the seq_cst fence in try_push() / close() so neither side can
+            // reorder its load past its store under C++20 [atomics.order] / ARMv8.3 LDAPR.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            wait_cv_.wait_for(lock, timeout, [this, seen_wake] {
+                return !empty() || closed() || wake_epoch_ != seen_wake;
             });
             waiters_.fetch_sub(1, std::memory_order_release);
         }
@@ -110,13 +114,14 @@ class SpscChannel {
 
     void wake() {
         const std::lock_guard<std::mutex> lock(wait_mu_);
+        ++wake_epoch_;
         wait_cv_.notify_all();
     }
 
     // Producer signals end-of-stream (stdin EOF). The consumer must still drain: a
     // closed channel can hold messages, and treating closed as empty is how the last
     // request before EOF gets dropped.
-    void close() noexcept {
+    void close() {
         closed_.store(true, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (waiters_.load(std::memory_order_acquire) > 0) {
@@ -141,15 +146,19 @@ class SpscChannel {
     // Approximate under concurrency, exact when only one side is running. Named so no
     // call site can mistake it for a synchronisation point.
     [[nodiscard]] std::size_t size_approx() const noexcept {
-        const std::size_t tail = tail_.load(std::memory_order_acquire);
         const std::size_t head = head_.load(std::memory_order_acquire);
-        return tail - head;
+        const std::size_t tail = tail_.load(std::memory_order_acquire);
+        return tail >= head ? (tail - head) : 0;
     }
 
     [[nodiscard]] std::size_t capacity() const noexcept { return slots_.size(); }
 
   private:
     static constexpr std::size_t round_up_pow2(std::size_t n) noexcept {
+        constexpr std::size_t kMaxPow2 = std::size_t{1} << (sizeof(std::size_t) * 8 - 1);
+        if (n >= kMaxPow2) {
+            return kMaxPow2;
+        }
         std::size_t p = 1;
         while (p < n) {
             p <<= 1U;
@@ -172,6 +181,7 @@ class SpscChannel {
     alignas(kCacheLinePad) std::atomic<std::uint32_t> waiters_{0};
     std::mutex wait_mu_;
     std::condition_variable wait_cv_;
+    std::uint64_t wake_epoch_ = 0;
 };
 
 } // namespace lmp::platform

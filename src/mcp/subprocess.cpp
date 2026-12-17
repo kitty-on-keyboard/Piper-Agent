@@ -28,6 +28,8 @@ struct Pipe {
         if (::pipe(fds) != 0) {
             throw std::system_error(errno, std::generic_category(), "pipe");
         }
+        (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     }
     ~Pipe() {
         if (fds[0] >= 0) { ::close(fds[0]); }
@@ -90,8 +92,13 @@ Subprocess::Subprocess(Options options) {
         posix_spawn_file_actions_adddup2(&actions, err_pipe->fds[1], STDERR_FILENO);
     } else if (options.stderr_mode == StderrMode::kDiscard) {
         posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    } else {
+        // kInherit: explicitly inherit STDERR_FILENO because POSIX_SPAWN_CLOEXEC_DEFAULT
+        // closes every descriptor not referenced by a file action on macOS.
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+#endif
     }
-    // kInherit: no action. The child keeps our stderr, and there is no pipe to fill.
 
     // The child's working directory, when the caller named one. A path that does not
     // exist makes posix_spawn itself fail, which is the right outcome: the alternative is
@@ -137,7 +144,23 @@ Subprocess::Subprocess(Options options) {
     }
     std::vector<char*> envp_ptrs = envp.finish();
 
-    const int rc = posix_spawnp(&pid_, options.program.c_str(), &actions, nullptr,
+    posix_spawnattr_t attr;
+    if (const int attr_rc = ::posix_spawnattr_init(&attr); attr_rc != 0) {
+        throw std::system_error(attr_rc, std::generic_category(), "posix_spawnattr_init");
+    }
+    struct AttrGuard {
+        posix_spawnattr_t* a;
+        ~AttrGuard() { ::posix_spawnattr_destroy(a); }
+    } attr_guard{&attr};
+    short spawn_flags = POSIX_SPAWN_SETPGROUP;
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    // Close any stray descriptors beyond stdin/stdout/stderr in the MCP child.
+    spawn_flags = static_cast<short>(spawn_flags | POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+    (void)::posix_spawnattr_setflags(&attr, spawn_flags);
+    (void)::posix_spawnattr_setpgroup(&attr, 0);
+
+    const int rc = posix_spawnp(&pid_, options.program.c_str(), &actions, &attr,
                                 argv_ptrs.data(), envp_ptrs.data());
     if (rc != 0) {
         pid_ = -1;
@@ -207,6 +230,7 @@ void Subprocess::terminate(std::chrono::milliseconds grace) noexcept {
         return;
     }
 
+    ::kill(-pid_, SIGTERM);
     ::kill(pid_, SIGTERM);
 
     // Poll rather than sleep-then-check: a server that exits in 5 ms should not cost
@@ -229,6 +253,7 @@ void Subprocess::terminate(std::chrono::milliseconds grace) noexcept {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
+    ::kill(-pid_, SIGKILL);
     ::kill(pid_, SIGKILL);
     if (::waitpid(pid_, &status, 0) == pid_) {
         exit_status_ = status;

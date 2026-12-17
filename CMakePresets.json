@@ -19,11 +19,21 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "LMP_SANITIZE": "ON"
       }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan (concurrency gate)",
+      "binaryDir": "${sourceDir}/build-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LMP_TSAN": "ON"
+      }
     }
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
-    { "name": "asan", "configurePreset": "asan" }
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" }
   ],
   "testPresets": [
     {
@@ -35,6 +45,12 @@
     {
       "name": "gate-asan",
       "configurePreset": "asan",
+      "filter": { "include": { "label": "gate" } },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "gate-tsan",
+      "configurePreset": "tsan",
       "filter": { "include": { "label": "gate" } },
       "output": { "outputOnFailure": true }
     },

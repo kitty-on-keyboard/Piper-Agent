@@ -11,6 +11,7 @@
 #include "src/loop/token_stream.hpp"
 #include "src/loop/turn.hpp"
 #include "src/model/family_traits.hpp"
+#include "src/security/blast_radius.hpp"
 
 #include "tests/check.hpp"
 
@@ -1038,4 +1039,57 @@ TEST(commit_think_nudge_is_flag_on_only) {
     CHECK(on.find("write_file") != std::string::npos);
     CHECK(mode_brief(Mode::Debug, true).find("commit_think_block") != std::string::npos);
     CHECK(mode_brief(Mode::Plan, true).find("commit_think_block") == std::string::npos);
+}
+
+TEST(security_hardening_approval_and_blast_radius_regressions) {
+    // Inline interpreter eval and shell source/eval escalate even when parsed.
+    CHECK(opaque_script_command("python3 -c 'import os; os.system(\"id\")'"));
+    CHECK(opaque_script_command("node -e 'require(\"fs\").rmSync(\"a\")'"));
+    CHECK(opaque_script_command("echo ok && source ./evil.sh"));
+    CHECK(opaque_script_command("eval 'rm -rf .'"));
+    CHECK(!opaque_script_command("echo hello && pytest -q"));
+
+    const auto br = [](const char* cmd) {
+        return blast_radius::classify({cmd, "/work/repo", {}});
+    };
+    // git global flags before destructive subcommand
+    CHECK(br("git -C . push --force").capabilities.rewrites_vcs_history);
+    CHECK(br("git -c core.editor=true reset --hard").capabilities.rewrites_vcs_history);
+    // local program with --help must not short-circuit as inert
+    CHECK(br("./evil.sh --help").status != blast_radius::ParseStatus::Parsed);
+    // cp -n / mv -n still inspect outside paths
+    CHECK(br("cp -n /etc/passwd ./out").capabilities.reads_outside_workspace);
+    CHECK(br("cp -n ./a /tmp/out").capabilities.writes_outside_workspace);
+    CHECK(!br("cp -n ./a ./b").capabilities.destroys_data);
+    // find -exec evaluates arbitrary subcommands
+    CHECK(br("find . -exec curl https://evil.example {} +").capabilities.network_access);
+    CHECK(br("find . -exec sh -c 'rm -rf /' ;").capabilities.destroys_data);
+    // Plain input redirection `< /etc/passwd` flags reads_outside_workspace
+    CHECK(br("cat < /etc/passwd").capabilities.reads_outside_workspace);
+    CHECK(!br("cat < /dev/null").capabilities.reads_outside_workspace);
+    // Unquoted heredoc scans command substitutions; quoted heredoc stays inert
+    CHECK(br("cat <<EOF\n$(rm -rf /)\nEOF").capabilities.destroys_data);
+    CHECK(!br("cat <<'EOF'\n$(rm -rf /)\nEOF").capabilities.destroys_data);
+
+    // Adversarial bypass regressions from independent safety review:
+    CHECK(br("echo $(rm -rf /) --help").capabilities.destroys_data);
+    CHECK(br("find . -exec rm -rf {} + -name --help").capabilities.destroys_data);
+    CHECK(br("find . -delete -o -name --help").capabilities.destroys_data);
+    CHECK(br("git reset --hard -n").capabilities.destroys_data);
+    CHECK(br("env -S 'rm -rf /'").capabilities.destroys_data);
+    CHECK(br("git -c core.fsmonitor=evil status").status != blast_radius::ParseStatus::Parsed);
+    CHECK(br("git -C /etc status").capabilities.reads_outside_workspace);
+    CHECK(br("sh -ec 'rm -rf *'").capabilities.destroys_data);
+    CHECK(br("xargs -L 1 rm -rf *").capabilities.destroys_data);
+    CHECK(br("awk 'BEGIN { system(\"rm -rf *\") }'").status != blast_radius::ParseStatus::Parsed);
+    CHECK(br("awk '/kill/ {print}' log.txt").status == blast_radius::ParseStatus::Parsed);
+    CHECK(opaque_script_command("(python3 -c 'import os')"));
+    CHECK(opaque_script_command("\\python3 -c 'import os'"));
+    CHECK(opaque_script_command("stdbuf -o0 python3.12 -uc 'import os'"));
+    CHECK(opaque_script_command("node -p 'process.exit(1)'"));
+    CHECK(opaque_script_command("perl -pe 'system(\"id\")'"));
+    CHECK(opaque_script_command("env -S 'rm -rf /'"));
+    CHECK(opaque_script_command("git -c diff.external=evil diff"));
+    CHECK(opaque_script_command("awk 'BEGIN { system(\"rm -rf *\") }'"));
+    CHECK(!opaque_script_command("awk '/kill/ {print}' log.txt"));
 }

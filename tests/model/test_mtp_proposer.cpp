@@ -131,13 +131,16 @@ TEST(a_full_round_seeds_the_next_one_so_it_pays_for_one_step_fewer) {
     fwd.steps.clear();
     p.settle(2, std::span<const TokenId>(committed), 0, fwd);
 
-    // Nothing to trim on full acceptance, and the head catches up on the bonus token only
-    // -- the two accepted drafts it had already forwarded must NOT be replayed.
+    // Cold start appended [context.back(), first[0]] (2 slots). On full acceptance of
+    // [first[0], first[1], 99], nothing is trimmed; the head catches up on first[1]
+    // (paired with verify[1] == report[0] == 20.0) AND the bonus 99 (paired with
+    // verify[2] == report[1] == 21.0), keeping KV aligned 1:1 with the target.
     CHECK(fwd.trims.empty());
-    REQUIRE(fwd.steps.size() == 1);
-    CHECK_EQ(fwd.steps[0].tok, TokenId{99});
-    // The bonus pairs with verification row index `accepted` == 2, which is report[1].
-    CHECK(fwd.steps[0].hidden_tag == 21.0F);
+    REQUIRE(fwd.steps.size() == 2);
+    CHECK_EQ(fwd.steps[0].tok, first[1]);
+    CHECK(fwd.steps[0].hidden_tag == 20.0F);
+    CHECK_EQ(fwd.steps[1].tok, TokenId{99});
+    CHECK(fwd.steps[1].hidden_tag == 21.0F);
 
     // The next round opens with that seed: two drafts for the price of ONE step.
     fwd.report = {tag(30.0F)};
@@ -145,6 +148,19 @@ TEST(a_full_round_seeds_the_next_one_so_it_pays_for_one_step_fewer) {
     const std::vector<TokenId> second = p.propose(committed, 8, fwd);
     CHECK_EQ(second.size(), std::size_t{2});
     CHECK_EQ(fwd.steps.size(), std::size_t{1});
+
+    // Seeded partial acceptance: round 2 appended [second[0]] (1 slot). If 0 drafts
+    // survive, that 1 slot comes back off; if 1 survives, 0 slots come off and only the
+    // bonus is forwarded.
+    fwd.report = {tag(40.0F), tag(41.0F)};
+    fwd.steps.clear();
+    fwd.trims.clear();
+    const std::vector<TokenId> committed2{second[0], 77};
+    p.settle(1, std::span<const TokenId>(committed2), 0, fwd);
+    CHECK(fwd.trims.empty());
+    REQUIRE(fwd.steps.size() == 1);
+    CHECK_EQ(fwd.steps[0].tok, TokenId{77});
+    CHECK(fwd.steps[0].hidden_tag == 40.0F);
 }
 
 TEST(partial_acceptance_trims_exactly_the_positions_the_target_did_not_keep) {
@@ -163,11 +179,11 @@ TEST(partial_acceptance_trims_exactly_the_positions_the_target_did_not_keep) {
     const std::vector<TokenId> committed{drafted[0], 99};
     p.settle(1, std::span<const TokenId>(committed), 0, fwd);
 
-    // Appended 3, kept 1 -> exactly 2 come back off. Trimming the wrong count is the
-    // defect that never surfaces: the head stays ahead of the target for the rest of the
-    // turn and every later draft is built on a continuation that did not happen.
+    // Cold start appended 3 slots: [context.back(), drafted[0], drafted[1]]. Keeping
+    // context.back() + drafted[0] (2 slots) trims exactly 1 (drafted[1]), keeping KV
+    // aligned 1:1 with the target before appending the bonus token.
     REQUIRE(fwd.trims.size() == 1);
-    CHECK_EQ(fwd.trims[0], std::size_t{2});
+    CHECK_EQ(fwd.trims[0], std::size_t{1});
 
     // Then it catches up on the bonus only -- draft 0 was already forwarded and kept.
     //
@@ -265,12 +281,15 @@ TEST(a_deferred_prefix_shifts_which_hidden_rows_the_drafts_pair_against) {
     const std::vector<TokenId> committed{drafted[0], drafted[1], 99};
     p.settle(2, std::span<const TokenId>(committed), 2, fwd);
 
-    // Full acceptance, so the head only catches up on the bonus. The bonus pairs with
-    // verify[accepted] == verify[2], which with prefix 2 is rows[2 - 1 + 2] == rows[3].
+    // Cold start appended [context.back(), drafted[0], drafted[1]] (3 slots); on full
+    // acceptance of 2 drafts, nothing is trimmed and the head catches up on drafted[1]
+    // (verify[1] == rows[2] == 52.0) plus the bonus 99 (verify[2] == rows[3] == 53.0).
     CHECK(fwd.trims.empty());
-    REQUIRE(fwd.steps.size() == 1);
-    CHECK_EQ(fwd.steps[0].tok, TokenId{99});
-    CHECK(fwd.steps[0].hidden_tag == 53.0F);
+    REQUIRE(fwd.steps.size() == 2);
+    CHECK_EQ(fwd.steps[0].tok, drafted[1]);
+    CHECK(fwd.steps[0].hidden_tag == 52.0F);
+    CHECK_EQ(fwd.steps[1].tok, TokenId{99});
+    CHECK(fwd.steps[1].hidden_tag == 53.0F);
 }
 
 TEST(a_deferred_prefix_pairs_a_partially_accepted_draft_against_its_own_row) {
@@ -292,9 +311,10 @@ TEST(a_deferred_prefix_pairs_a_partially_accepted_draft_against_its_own_row) {
     const std::vector<TokenId> committed{drafted[0], 99};
     p.settle(1, std::span<const TokenId>(committed), 1, fwd);
 
-    // Appended 3, kept 1 -> 2 come back off, exactly as with no prefix.
+    // Cold start appended [context.back(), drafted[0], drafted[1]] (3 slots); keeping
+    // context.back() + drafted[0] trims exactly 1 (drafted[1]).
     REQUIRE(fwd.trims.size() == 1);
-    CHECK_EQ(fwd.trims[0], std::size_t{2});
+    CHECK_EQ(fwd.trims[0], std::size_t{1});
 
     // verify[i] == rows[prefix - 1 + i] == rows[i], so the bonus at verify[1] is rows[1]
     // -- the row AFTER the one surviving draft. rows[2] and rows[3] follow drafts the

@@ -78,6 +78,12 @@ struct TaskPacket {
     // Skills to preload into the context store on start (by id).
     std::vector<std::string> preload_skills;
 
+    // Optional runtime write scope: explicit allowlist/denylist of workspace-relative
+    // paths (populated from task.json `allowed_write_paths` / `denied_write_paths` and
+    // explicit `DO NOT TOUCH:` lines in the task brief).
+    std::vector<std::string> allowed_write_paths;
+    std::vector<std::string> denied_write_paths;
+
     // What a question from the model does: "wait" for answer.json (a detached run or a
     // --jsonl reader can answer), "continue" (answer the first one unattended, end on
     // the next), or "end" (end at once). Empty in task.json = decided at launch by

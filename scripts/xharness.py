@@ -86,10 +86,9 @@ def run_one(arm, task_name, cmd_builder):
     wall = time.time() - started
 
     try:
-        check = subprocess.run(
-            ["/bin/sh", "-c", contract.check], cwd=workspace,
-            capture_output=True, text=True,
-            timeout=disk.get("check_timeout_seconds", 120),
+        check = ae._run_eval_check_cmd(
+            workspace, contract.check, os.environ.copy(),
+            disk.get("check_timeout_seconds", 120),
         )
         check_rc = check.returncode
         check_detail = (check.stdout + check.stderr)[-2048:]

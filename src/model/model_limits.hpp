@@ -5,7 +5,16 @@
 #include <cstddef>
 #include <string>
 
+#include "src/model/qwen_tokenizer.hpp"
+
 namespace lmp::model {
+
+// Detects Family::Qwen4 vs Family::Qwen3 from `config.json` without loading weights.
+[[nodiscard]] Family detect_model_family(const std::string& model_dir);
+
+// Resolves `model_dir/tokenizer.json` or falls back to
+// `model_dir/tokenizer-compat/tokenizer.json` (used by raw HF Qwen4 exports).
+[[nodiscard]] std::string resolve_tokenizer_json(const std::string& model_dir);
 
 // text_config.max_position_embeddings (or root), or 0 when absent / unreadable.
 [[nodiscard]] int load_max_position_embeddings(const std::string& model_dir);

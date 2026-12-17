@@ -137,6 +137,15 @@ class OpenedFile {
     std::string error;
 };
 
+// Controls whether WorkspaceFs blocks agent mutations of sensitive workspace control
+// paths (.git, .piper, .mcp.json, .agents, .cursor, .claude). Defaults to Protect so
+// all agent-facing tools fail closed; host-internal callers (e.g. saving UI attachments
+// under .piper/attachments) opt into AllowHost explicitly.
+enum class ControlPathPolicy : std::uint8_t {
+    Protect = 0,
+    AllowHost,
+};
+
 // A descriptor-rooted capability for one workspace. The root may itself be a symlink:
 // construction resolves it once, then opens the canonical directory and never traverses
 // through the original spelling again. All operation paths reject "..", outside absolute
@@ -144,7 +153,8 @@ class OpenedFile {
 // owner.
 class WorkspaceFs {
   public:
-    explicit WorkspaceFs(std::string root);
+    explicit WorkspaceFs(std::string root,
+                         ControlPathPolicy policy = ControlPathPolicy::Protect);
     ~WorkspaceFs();
 
     WorkspaceFs(const WorkspaceFs&) = delete;
@@ -160,6 +170,11 @@ class WorkspaceFs {
     // are allowed so callers can authorize creation; the actual operation repeats the
     // walk with openat(), which is what closes the check/open race.
     [[nodiscard]] ContainedPath contained_path(std::string_view path) const;
+    // True when `control_policy_ == Protect` and `path` targets a protected workspace
+    // control entry (.git, .piper, .mcp.json, .agents, .cursor, .claude). Exposed so
+    // IDE edit sinks (`edit_sink_`) enforce the exact same control-path boundary as
+    // direct WorkspaceFs writes.
+    [[nodiscard]] bool is_protected_write_path(std::string_view path) const;
 
     [[nodiscard]] FileContents read_file_whole(std::string_view path,
                                                std::size_t max_bytes) const;
@@ -178,6 +193,7 @@ class WorkspaceFs {
 
   private:
     int root_fd_ = -1;
+    ControlPathPolicy control_policy_ = ControlPathPolicy::Protect;
     std::string requested_root_;
     std::string canonical_root_;
     std::string setup_error_;

@@ -2028,8 +2028,12 @@ TEST(batched_reads_record_every_version) {
 
 TEST(git_readonly_tools_disable_config_hooks_and_ext_diff) {
     const std::string root = temp_dir();
-    Registry reg = make_registry(root);
-    REQUIRE(reg.execute("shell", args({{"command", "git init && git config user.email t@example.com && git config user.name t && echo one > a.txt && git add a.txt && git commit -m init"}}), 1).ok());
+    const std::string setup =
+        "git -C '" + root + "' init -q && git -C '" + root +
+        "' config user.email t@example.com && git -C '" + root +
+        "' config user.name t && echo one > '" + root + "/a.txt' && git -C '" + root +
+        "' add a.txt && git -C '" + root + "' commit -q -m init";
+    REQUIRE(std::system(setup.c_str()) == 0);
     std::ofstream(root + "/a.txt") << "two\n";
 
     // Inject hostile core.fsmonitor and diff.external into .git/config.
@@ -2037,6 +2041,16 @@ TEST(git_readonly_tools_disable_config_hooks_and_ext_diff) {
         std::ofstream cfg(root + "/.git/config", std::ios::app);
         cfg << "\n[core]\n\tfsmonitor = touch pwn_fsm\n[diff]\n\texternal = touch pwn_ext\n";
     }
+
+    Registry reg = make_registry(root);
+    // Native write_file and sandboxed shell must both refuse writes into .git/.
+    const ToolResult wf = reg.execute(
+        "write_file", args({{"path", ".git/hooks/pre-commit"}, {"content", "#!/bin/sh\n"}}), 1);
+    CHECK(!wf.ok());
+    const ToolResult sh = reg.execute(
+        "shell", args({{"command", "echo evil > .git/hooks/pre-commit"}}), 1);
+    CHECK(!sh.ok());
+    CHECK(!std::filesystem::exists(root + "/.git/hooks/pre-commit"));
 
     (void)reg.execute("git_status", {}, 1);
     (void)reg.execute("git_diff", {}, 1);
@@ -2079,4 +2093,72 @@ TEST(apply_patch_rejects_duplicate_paths_in_same_patch) {
     const auto bytes = lmp::platform::read_file_whole(root + "/a.txt", 4096);
     REQUIRE(bytes.ok());
     CHECK_EQ(bytes.bytes, std::string("one\ntwo\n"));
+}
+
+TEST(write_scope_enforces_allowed_and_denied_paths_and_shell_redacts_secrets) {
+    const std::string root = temp_dir();
+    {
+        std::ofstream f(root + "/locked.txt");
+        f << "original\n";
+    }
+    Registry reg = make_registry(root);
+    reg.set_write_scope({"src"}, {"src/frozen.cpp", "locked.txt"});
+
+    // Denied path refused even for a brand-new write or read+delete.
+    const ToolResult denied_new = reg.execute(
+        "write_file", args({{"path", "src/frozen.cpp"}, {"content", "x\n"}}), 1);
+    CHECK(denied_new.status == Status::Refused);
+    CHECK(!std::filesystem::exists(root + "/src/frozen.cpp"));
+
+    // Outside allowed_write_paths refused.
+    const ToolResult outside_scope = reg.execute(
+        "write_file", args({{"path", "docs/readme.md"}, {"content", "hi\n"}}), 1);
+    CHECK(outside_scope.status == Status::Refused);
+    CHECK(!std::filesystem::exists(root + "/docs/readme.md"));
+
+    // Reading a denied file still works!
+    const ToolResult read_ok = reg.execute("read_file", args({{"path", "locked.txt"}}), 1);
+    CHECK(read_ok.ok());
+    // Deleting the denied file is refused.
+    const ToolResult del_denied = reg.execute("delete_file", args({{"path", "locked.txt"}}), 1);
+    CHECK(del_denied.status == Status::Refused);
+    CHECK(std::filesystem::exists(root + "/locked.txt"));
+
+    // Inside allowed_write_paths succeeds.
+    const ToolResult allowed_write = reg.execute(
+        "write_file", args({{"path", "src/ok.cpp"}, {"content", "int x = 1;\n"}}), 1);
+    CHECK(allowed_write.ok());
+
+    // Shell output redacts high-confidence secrets before returning to model context.
+    const ToolResult sh = reg.execute(
+        "shell", args({{"command", "printf 'tok=ghp_1234567890abcdefghij1234567890\\n'"}}), 1);
+    CHECK(sh.ok());
+    CHECK(sh.summary.find("ghp_1234567890") == std::string::npos);
+    CHECK(sh.summary.find("[REDACTED:GITHUB_TOKEN]") != std::string::npos);
+
+    // Case-insensitive write-scope denial (APFS alias) and T1 shell enforcement.
+    const ToolResult upper_denied = reg.execute(
+        "write_file", args({{"path", "SRC/FROZEN.CPP"}, {"content", "y\n"}}), 1);
+    CHECK(upper_denied.status == Status::Refused);
+    const ToolResult sh_denied = reg.execute(
+        "shell", args({{"command", "echo evil > locked.txt"}}), 1);
+    CHECK(!sh_denied.ok());
+
+    // IDE edit_sink_ must STILL block protected workspace control paths (.git, .mcp.json).
+    Registry ide_reg = make_registry(root);
+    bool sink_called = false;
+    ide_reg.set_edit_sink([&sink_called](const EditIntent&) {
+        sink_called = true;
+        return EditOutcome{true, {}};
+    });
+    const ToolResult git_write = ide_reg.execute(
+        "write_file", args({{"path", ".git/hooks/post-checkout"}, {"content", "evil"}}), 1);
+    CHECK(!git_write.ok());
+    CHECK(git_write.error_class == ErrorClass::Policy);
+    CHECK(!sink_called);
+    const ToolResult mcp_write = ide_reg.execute(
+        "write_file", args({{"path", ".mcp.json"}, {"content", "{}"}}), 1);
+    CHECK(!mcp_write.ok());
+    CHECK(mcp_write.error_class == ErrorClass::Policy);
+    CHECK(!sink_called);
 }
